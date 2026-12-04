@@ -39,7 +39,8 @@ export function filterOperatorsFor(type: string): FilterOperator[] {
   if (type === 'select' || type === 'radio' || type === 'multi_select' || type === 'relation') {
     return ['eq', 'neq', 'empty', 'not_empty']
   }
-  if (type === 'formula' || type === 'lookup' || type === 'media' || type === 'row_id') return ['empty', 'not_empty']
+  if (type === 'formula') return [...textFilterOperators]
+  if (type === 'lookup' || type === 'media' || type === 'row_id') return ['empty', 'not_empty']
   if (type === 'tags' || type === 'user' || type === 'status') return ['eq', 'neq', 'empty', 'not_empty']
   return [...textFilterOperators]
 }

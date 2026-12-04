@@ -2,6 +2,7 @@ import { and, asc, desc, eq, gt, inArray, lt, ne, sql } from 'drizzle-orm'
 import { generateKeyBetween } from 'fractional-indexing'
 import {
   csvTable,
+  isFilterGroup,
   normalizeCsvDelimiter,
   toCsv,
   type FilterNode,
@@ -38,7 +39,14 @@ import { advanceRowVersion, rowFieldKeys } from './versions.js'
 import { allows, assertCan, resolveGrants } from '../../security/access.js'
 import { writeAudit } from '../../security/audit.js'
 import type { Subject } from '../../security/subject.js'
-import { canonicalizeFormatRules, evaluateFormulasForRows } from '../formulas/service.js'
+import {
+  canonicalizeFormatRules,
+  ensureFormulaCache,
+  evaluateFormulasForRows,
+  formulaQueryScope,
+  refreshDependentFormulas,
+  type FormulaTouch,
+} from '../formulas/service.js'
 import { assertNoConnectorBinding } from '../connectors/guard.js'
 import { assertTableDataEditable } from '../tables/resolve.js'
 import {
@@ -56,7 +64,41 @@ import { rowDisplayTitle } from './titles.js'
 import { announceAssignments, readPreviousUserIds, recordAutomationFailure, recordTitle, titleFromInput } from './notices.js'
 import { runProjectAutomations } from './automations.js'
 import { rowDeleteRestriction } from './delete-guard.js'
-import { footerColumns, groupSummary, queryRows, type SortSpec } from './query.js'
+import { footerColumns, groupSummary, queryRows, type FormulaQueryScope, type SortSpec } from './query.js'
+
+function formulaColumnsUsed(
+  columns: { id: string; type: string }[],
+  filter?: FilterNode | null,
+  sort?: { columnId: string } | null,
+) {
+  const ids = new Set<string>()
+  const walk = (node: FilterNode | null | undefined) => {
+    if (!node) return
+    if (isFilterGroup(node)) {
+      for (const child of node.conditions) walk(child)
+      return
+    }
+    ids.add(node.columnId)
+  }
+  walk(filter)
+  if (sort) ids.add(sort.columnId)
+  const formulaIds = new Set(columns.filter((column) => column.type === 'formula').map((column) => column.id))
+  return [...ids].filter((id) => formulaIds.has(id))
+}
+
+async function scopeForFormulaQuery(
+  db: AppDatabase,
+  subject: Subject,
+  tableId: string,
+  columns: { id: string; type: string }[],
+  filter?: FilterNode | null,
+  sort?: { columnId: string } | null,
+): Promise<FormulaQueryScope> {
+  const scope = await formulaQueryScope(db, subject)
+  const ids = formulaColumnsUsed(columns, filter, sort)
+  if (ids.length > 0) await ensureFormulaCache(db, subject, tableId, ids)
+  return scope
+}
 import { publishRealtime, publishRowUpdated, publishTableSignal } from '../realtime/publish.js'
 import { visibleColumns } from './visible-columns.js'
 
@@ -503,6 +545,7 @@ export async function listRows(
     shell.projectId,
     await loadColumns(db, physical.id),
   )
+  const formulaScope = await scopeForFormulaQuery(db, subject, physical.id, columns, input.filter, input.sort)
   const page = await queryRows(db, {
     tableId: physical.id,
     columns,
@@ -513,6 +556,7 @@ export async function listRows(
     sort: input.sort,
     filter: input.filter,
     q: input.q,
+    formulaScope,
   })
   const cells = await cellsFor(
     db,
@@ -780,6 +824,7 @@ export async function createRow(
   env?: Env,
   runAutomations = true,
   automationScope: 'all' | 'local' = 'all',
+  refreshFormulas = true,
 ) {
   const table = await requireEditableTable(db, subject, tableId, 'edit')
   const dataTableId = table.mirrorOfTableId ?? table.id
@@ -815,6 +860,15 @@ export async function createRow(
     }
     return created
   })
+  if (refreshFormulas) {
+    await refreshDependentFormulas(
+      db,
+      subject,
+      Object.keys(cells).map((columnId) => ({ tableId: dataTableId, columnId, rowId: row.id })),
+      [dataTableId],
+      { publish: false },
+    )
+  }
   if (notify) await publishTableSignal(db, subject.id, table.id, 'rows.changed')
   await recordCellHistory(
     db,
@@ -984,6 +1038,15 @@ export async function patchRow(
       )
     }
   })
+  if (columnIds.length > 0) {
+    await refreshDependentFormulas(
+      db,
+      subject,
+      columnIds.map((columnId) => ({ tableId: table.id, columnId, rowId: row.id })),
+      [],
+      { publish: false },
+    )
+  }
   await writeAudit(db, subject, {
     action: 'cell.update',
     resourceType: 'row',
@@ -1054,7 +1117,9 @@ export async function deleteRow(db: AppDatabase, subject: Subject, rowId: string
     undefined,
     'row_deleted',
   )
+  const touches: FormulaTouch[] = columns.map((column) => ({ tableId: table.id, columnId: column.id, rowId: row.id }))
   await db.delete(tableRows).where(eq(tableRows.id, row.id))
+  await refreshDependentFormulas(db, subject, touches, [table.id], { publish: false })
   await writeAudit(db, subject, {
     action: 'row.delete',
     resourceType: 'row',
@@ -1138,6 +1203,15 @@ export async function bulkPatch(
       }
     }
   })
+  await refreshDependentFormulas(
+    db,
+    subject,
+    updates.flatMap((update) =>
+      Object.keys(update.cells).map((columnId) => ({ tableId: dataTableId, columnId, rowId: update.rowId })),
+    ),
+    [],
+    { publish: false },
+  )
   await writeAudit(db, subject, {
     action: 'cell.bulk_update',
     resourceType: 'table',
@@ -1219,6 +1293,13 @@ async function writeAutomationCells(
     null,
     Object.keys(cells).filter((columnId) => columns.some((item) => item.id === columnId)),
   )
+  await refreshDependentFormulas(
+    db,
+    subject,
+    Object.keys(cells).map((columnId) => ({ tableId, columnId, rowId })),
+    [],
+    { publish: false },
+  )
   await publishTableSignal(db, subject.id, tableId, 'rows.changed')
 }
 
@@ -1288,13 +1369,14 @@ export async function duplicateRows(
   const created: string[] = []
   const notes: Record<string, string> = {}
   const columns = await loadColumns(db, tableId)
+  const copied: FormulaTouch[] = []
   await db.transaction(async (tx) => {
     const database = tx
     for (const rowId of rowIds) {
       const { row } = await assertRow(database, subject, rowId, 'view')
       notes[row.id] = row.notes ?? ''
       const cells = await cellsFor(database, [row.id])
-      const copy = await createRow(database, subject, tableId, {}, {}, false)
+      const copy = await createRow(database, subject, tableId, {}, {}, false, undefined, true, 'all', false)
       if (row.color || row.notes)
         await database
           .update(tableRows)
@@ -1303,8 +1385,10 @@ export async function duplicateRows(
       for (const cell of cells) {
         const column = columns.find((item) => item.id === cell.columnId)
         if (!column) continue
-        if (isWritable(column.type))
+        if (isWritable(column.type)) {
           await writeCell(database, tableId, copy.id, column, readCell(column, cell), cell.background)
+          copied.push({ tableId, columnId: column.id, rowId: copy.id })
+        }
         if (storedRules(cell.formatRules).length > 0)
           await setCellFormats(
             database,
@@ -1317,6 +1401,7 @@ export async function duplicateRows(
       created.push(copy.id)
     }
   })
+  await refreshDependentFormulas(db, subject, copied, [tableId], { publish: false })
   await publishTableSignal(db, subject.id, tableId, 'rows.changed')
   return { rowIds: created, notes }
 }
@@ -1363,6 +1448,13 @@ export async function fillDown(
       await writeCell(database, dataTableId, row.id, column, value)
     }
   })
+  await refreshDependentFormulas(
+    db,
+    subject,
+    input.rowIds.slice(1).map((rowId) => ({ tableId: dataTableId, columnId: column.id, rowId })),
+    [],
+    { publish: false },
+  )
   await publishTableSignal(db, subject.id, table.id, 'rows.changed')
 }
 
@@ -1406,6 +1498,7 @@ export async function footer(
     await loadColumns(db, physical.id),
   )
   const chosen = (columnIds ? columns.filter((column) => columnIds.includes(column.id)) : columns).filter((column) => !column.hidden)
+  const formulaScope = await scopeForFormulaQuery(db, subject, physical.id, columns, filter)
   return footerColumns(db, {
     tableId: physical.id,
     columns: chosen,
@@ -1413,6 +1506,7 @@ export async function footer(
     subjectType: subject.kind,
     subjectId: subject.id,
     filter,
+    formulaScope,
   })
 }
 
@@ -1437,6 +1531,7 @@ export async function tableSummary(
     if (!column || (column.type !== 'number' && column.type !== 'currency')) return []
     return [column]
   })
+  const formulaScope = await scopeForFormulaQuery(db, subject, physical.id, columns, input.filter)
   return {
     groups: await groupSummary(db, {
       tableId: physical.id,
@@ -1446,6 +1541,7 @@ export async function tableSummary(
       subjectType: subject.kind,
       subjectId: subject.id,
       filter: input.filter,
+      formulaScope,
     }),
   }
 }
@@ -1486,7 +1582,7 @@ export async function importCsv(
             const coerced = coerceImport(column, raw)
             if (coerced) cells[column.id] = readCell(column, coerced)
           })
-          const row = await createRow(tx, subject, table.id, cells, {}, false)
+          const row = await createRow(tx, subject, table.id, cells, {}, false, undefined, true, 'all', false)
           rows.push({ id: row.id, cells })
         }
         return rows
@@ -1498,6 +1594,7 @@ export async function importCsv(
       chunks.push({ chunk, error: error instanceof Error ? error.message : 'Import failed' })
     }
   }
+  await refreshDependentFormulas(db, subject, [], [table.mirrorOfTableId ?? table.id], { publish: false })
   await publishTableSignal(db, subject.id, table.id, 'rows.changed')
   await publishTableSignal(db, subject.id, table.id, 'columns.changed')
   const duplicates = await importDuplicateWarnings(db, subject, table.id, mapping, createdRows)
@@ -1514,6 +1611,7 @@ export async function exportCsv(
   const columns = (
     await visibleColumns(db, subject, shell.id, shell.projectId, await loadColumns(db, physical.id))
   ).filter((column) => !column.hidden)
+  const formulaScope = await scopeForFormulaQuery(db, subject, physical.id, columns, filter)
   const page = await queryRows(db, {
     tableId: physical.id,
     columns,
@@ -1521,6 +1619,7 @@ export async function exportCsv(
     subjectId: subject.id,
     limit: 100,
     filter,
+    formulaScope,
   })
   const all = [...page.rows]
   let cursor = page.nextCursor
@@ -1533,6 +1632,7 @@ export async function exportCsv(
       limit: 100,
       cursor,
       filter,
+      formulaScope,
     })
     all.push(...next.rows)
     cursor = next.nextCursor

@@ -1,4 +1,4 @@
-import { and, asc, count, eq, inArray, max, or, sql, sum, type SQL } from 'drizzle-orm'
+import { and, asc, count, eq, inArray, isNull, max, or, sql, sum, type SQL } from 'drizzle-orm'
 import {
   bracketRowAsks,
   canonicalize,
@@ -36,11 +36,12 @@ import {
 import { isDateRangeValue, selectColumnMultiple, swatchName, type FormatRule, type Grant } from '@datavalley/shared'
 import { readCell } from '../../column-types/index.js'
 import { badRequest } from '../../errors.js'
+import { deleteFormulaCacheById } from './formula-cache.js'
+import { publishTableSignal } from '../realtime/publish.js'
 import { allows, resolveGrants } from '../../security/access.js'
 import { sha256 } from '../../security/crypto.js'
 import type { Subject } from '../../security/subject.js'
 import { loadColumns, requireTable, type LoadedColumn } from '../tables/service.js'
-import { publishTableSignal } from '../realtime/publish.js'
 import { rowViewDenied } from '../rows/query.js'
 import { bracketCatalog, loadProjectCatalogColumns } from './catalog.js'
 
@@ -473,19 +474,32 @@ export async function saveFormula(db: AppDatabase, subject: Subject, columnId: s
   if (!column) throw badRequest('Unknown column')
   await requireTable(db, subject, column.tableId, 'edit')
   if (!expression.trim()) {
+    const existing = await db
+      .select({ rowId: formulas.rowId })
+      .from(formulas)
+      .where(rowId ? and(eq(formulas.columnId, column.id), eq(formulas.rowId, rowId)) : eq(formulas.columnId, column.id))
     if (rowId) await db.delete(formulas).where(and(eq(formulas.columnId, column.id), eq(formulas.rowId, rowId)))
     else await db.delete(formulas).where(eq(formulas.columnId, column.id))
+    await refreshDependentFormulas(
+      db,
+      subject,
+      existing.map((item) => ({ tableId: column.tableId, columnId: column.id, rowId: item.rowId })),
+      [],
+      { publish: false },
+    )
     if (notify) await publishTableSignal(db, subject.id, column.tableId, 'rows.changed')
     return { id: null, canonical: '', cycle: false }
   }
   const { canonical, ast } = await compileFormula(db, subject, column.tableId, expression)
   const refs = collectRefs(ast)
   const crosses = refs.some((ref) => ref.tableId && ref.tableId !== column.tableId)
+  const usesClock = await expressionUsesClock(db, ast, refs)
   const rows = rowId
     ? await db.select().from(tableRows).where(and(eq(tableRows.id, rowId), eq(tableRows.tableId, column.tableId))).limit(1)
     : await db.select().from(tableRows).where(eq(tableRows.tableId, column.tableId)).orderBy(asc(tableRows.position))
   if (rowId && rows.length === 0) throw badRequest('Unknown row')
   let first: { id: string; cycle: boolean } | null = null
+  const saved: (typeof formulas.$inferSelect)[] = []
   const graph = await loadFormulaGraph(db, [column.id, ...refs.map((ref) => ref.columnId)])
   for (const row of rows) {
     const cycle = placeFormula(graph, column.id, row.id, refs)
@@ -500,6 +514,7 @@ export async function saveFormula(db: AppDatabase, subject: Subject, columnId: s
         canonical,
         ast: { ...ast, cycle } as never,
         crossesTables: crosses,
+        usesClock,
       })
       .returning()
     if (refs.length) {
@@ -507,7 +522,21 @@ export async function saveFormula(db: AppDatabase, subject: Subject, columnId: s
         refs.map((ref) => ({ formulaId: formula.id, tableId: ref.tableId ?? column.tableId, columnId: ref.columnId, rowId: ref.rowId ?? null })),
       )
     }
+    saved.push(formula)
     first ??= { id: formula.id, cycle }
+  }
+  if (usesClock) await propagateClock(db, [column.id])
+  if (saved.length > 0) {
+    await evaluateFormulasForRows(db, subject, saved)
+    await refreshDependentFormulas(
+      db,
+      subject,
+      saved.flatMap((formula) =>
+        formula.columnId ? [{ tableId: formula.tableId, columnId: formula.columnId, rowId: formula.rowId }] : [],
+      ),
+      [],
+      { publish: false },
+    )
   }
   if (notify) await publishTableSignal(db, subject.id, column.tableId, 'rows.changed')
   return { id: first?.id ?? null, canonical, cycle: first?.cycle ?? false }
@@ -1366,10 +1395,28 @@ export async function evaluateFormulasForRows(
           .where(and(inArray(formulaCache.formulaId, formulaIds), inArray(formulaCache.rowId, pageRowIds)))
       : []
   const cacheByKey = new Map(cachedRows.map((row) => [`${row.formulaId}:${row.rowId}:${row.permissionHash}`, row]))
+  const catalogColumns = await catalogColumnIds(db, entries)
+
+  // A stored result is enough when the formula does not read the clock or a label that can be renamed.
+  // Writers delete this cache before they recompute. TODAY, NOW, and user or choice labels keep the stamp.
+  const verify: (typeof formulas.$inferSelect)[] = []
+  for (const entry of entries) {
+    if (!entry.columnId) continue
+    const clock = entry.usesClock || astUsesClock(entry.ast as AstNode)
+    const readsCatalog = collectRefs(entry.ast as AstNode).some((ref) => catalogColumns.has(ref.columnId))
+    const permissionHash = permissionHashFor(entry.crossesTables || hidesRows)
+    const cached = cacheByKey.get(`${entry.id}:${entry.rowId}:${permissionHash}`)
+    if (cached && !clock && !readsCatalog) {
+      values.set(formulaCellKey(entry.rowId, entry.columnId), cached.result as FormulaValue)
+      continue
+    }
+    verify.push(entry)
+  }
+  if (verify.length === 0) return values
 
   const { rowVersions, tableStamps, perEntry, labelStamps, statusStamps, tagStamps, userStamp, day } = await buildStampContext(
     db,
-    entries,
+    verify,
   )
   const stack = options.stack ?? new Set<string>()
   const nested = options.budget != null
@@ -1380,7 +1427,7 @@ export async function evaluateFormulasForRows(
     permissionHash: string
   }[] = []
 
-  for (const entry of entries) {
+  for (const entry of verify) {
     if (!entry.columnId) continue
     const key = formulaCellKey(entry.rowId, entry.columnId)
     const expanded = perEntry.get(entry.id) ?? emptyExpansion()
@@ -1488,4 +1535,186 @@ export async function valueForHiddenRef(db: AppDatabase, subject: Subject, ref: 
   const column = await map.column(ref.columnId)
   if (!column) return { error: '#REF' }
   return map.cell(column, ref.rowId ?? rowId)
+}
+
+export type FormulaTouch = { tableId: string; columnId: string; rowId: string }
+
+export type FormulaQueryScope = { hidesRows: boolean; permissionHash: string }
+
+const inlineFormulaLimit = 200
+
+export async function formulaQueryScope(db: AppDatabase, subject: Subject): Promise<FormulaQueryScope> {
+  const grants = await resolveGrants(db, subject)
+  return {
+    hidesRows: deniedRowIds(grants).size > 0,
+    permissionHash: sha256(JSON.stringify(grants)),
+  }
+}
+
+/** Loads stored results for these columns, computing any that are missing, so a filter sees every row. */
+export async function ensureFormulaCache(db: AppDatabase, subject: Subject, tableId: string, columnIds: string[]) {
+  const ids = [...new Set(columnIds)]
+  if (ids.length === 0) return
+  const stored = await db
+    .select()
+    .from(formulas)
+    .where(and(eq(formulas.tableId, tableId), inArray(formulas.columnId, ids)))
+  await evaluateFormulasForRows(db, subject, stored)
+}
+
+/**
+ * Recomputes formulas that read the changed cells and stores one result per viewer hash.
+ * A cascade past the inline limit only drops the cache: the next read still calculates a miss.
+ */
+export async function refreshDependentFormulas(
+  db: AppDatabase,
+  subject: Subject,
+  changes: FormulaTouch[],
+  wholeTableIds: string[] = [],
+  options: { publish?: boolean } = {},
+) {
+  const pending = changes.filter((change) => change.columnId && change.rowId)
+  const whole = new Set(wholeTableIds)
+  const seen = new Set<string>()
+  const affected: (typeof formulas.$inferSelect)[] = []
+  let depth = 0
+  while ((pending.length > 0 || whole.size > 0) && depth < LIMITS.maxDependencyDepth) {
+    depth += 1
+    const batch = pending.splice(0, pending.length)
+    const tables = [...whole]
+    whole.clear()
+    const columnIds = [...new Set(batch.map((change) => change.columnId))]
+    const matchers = []
+    if (columnIds.length > 0) matchers.push(inArray(formulaDependencies.columnId, columnIds))
+    if (tables.length > 0) matchers.push(and(inArray(formulaDependencies.tableId, tables), isNull(formulaDependencies.rowId)))
+    if (matchers.length === 0) break
+    const candidates = await db
+      .select({ formula: formulas })
+      .from(formulaDependencies)
+      .innerJoin(formulas, eq(formulas.id, formulaDependencies.formulaId))
+      .where(matchers.length === 1 ? matchers[0] : or(...matchers))
+    const wholeTables = new Set(tables)
+    for (const candidate of candidates) {
+      const formula = candidate.formula
+      if (seen.has(formula.id)) continue
+      if (!formulaReadsChange(formula, batch, wholeTables)) continue
+      seen.add(formula.id)
+      affected.push(formula)
+      if (formula.columnId) {
+        pending.push({ tableId: formula.tableId, columnId: formula.columnId, rowId: formula.rowId })
+      }
+    }
+  }
+  if (affected.length === 0) return
+  const ids = affected.map((formula) => formula.id)
+  await deleteFormulaCacheById(db, ids)
+  if (affected.length <= inlineFormulaLimit) await evaluateFormulasForRows(db, subject, affected)
+  if (options.publish === false) return
+  const tableIds = [...new Set(affected.map((formula) => formula.tableId))]
+  for (const tableId of tableIds) await publishTableSignal(db, subject.id, tableId, 'rows.changed')
+}
+
+async function expressionUsesClock(db: AppDatabase, ast: AstNode, refs: RefNode[]) {
+  if (astUsesClock(ast)) return true
+  const columnIds = [...new Set(refs.map((ref) => ref.columnId))]
+  if (columnIds.length === 0) return false
+  const [hit] = await db
+    .select({ id: formulas.id })
+    .from(formulas)
+    .where(and(eq(formulas.usesClock, true), inArray(formulas.columnId, columnIds)))
+    .limit(1)
+  return Boolean(hit)
+}
+
+async function propagateClock(db: AppDatabase, columnIds: string[]) {
+  const pending = [...new Set(columnIds)]
+  const seen = new Set<string>()
+  while (pending.length > 0) {
+    const columnId = pending.shift()
+    if (!columnId || seen.has(columnId)) continue
+    seen.add(columnId)
+    const dependents = await db
+      .select({ id: formulas.id, columnId: formulas.columnId, usesClock: formulas.usesClock })
+      .from(formulas)
+      .innerJoin(formulaDependencies, eq(formulaDependencies.formulaId, formulas.id))
+      .where(eq(formulaDependencies.columnId, columnId))
+    const unmarked = dependents.filter((item) => !item.usesClock)
+    if (unmarked.length === 0) continue
+    await db
+      .update(formulas)
+      .set({ usesClock: true })
+      .where(
+        inArray(
+          formulas.id,
+          unmarked.map((item) => item.id),
+        ),
+      )
+    for (const item of unmarked) {
+      if (item.columnId) pending.push(item.columnId)
+    }
+  }
+}
+
+const catalogTypes = new Set(['user', 'select', 'radio', 'multi_select', 'status', 'tags'])
+
+async function catalogColumnIds(db: AppDatabase, entries: (typeof formulas.$inferSelect)[]) {
+  const referenced = new Set<string>()
+  for (const entry of entries) {
+    for (const ref of collectRefs(entry.ast as AstNode)) referenced.add(ref.columnId)
+  }
+  const found = new Set<string>()
+  if (referenced.size === 0) return found
+  const columns = await db
+    .select({ id: tableColumns.id, type: tableColumns.type })
+    .from(tableColumns)
+    .where(inArray(tableColumns.id, [...referenced]))
+  const formulaColumns: string[] = []
+  for (const column of columns) {
+    if (catalogTypes.has(column.type)) found.add(column.id)
+    if (column.type === 'formula') formulaColumns.push(column.id)
+  }
+  if (formulaColumns.length === 0) return found
+  const nested = await db
+    .select({ columnId: formulas.columnId, ast: formulas.ast })
+    .from(formulas)
+    .where(inArray(formulas.columnId, formulaColumns))
+  const nestedRefs = new Map<string, string[]>()
+  const nestedIds = new Set<string>()
+  for (const formula of nested) {
+    if (!formula.columnId) continue
+    const refs = collectRefs(formula.ast as AstNode).map((ref) => ref.columnId)
+    nestedRefs.set(formula.columnId, refs)
+    for (const id of refs) nestedIds.add(id)
+  }
+  if (nestedIds.size === 0) return found
+  const nestedColumns = await db
+    .select({ id: tableColumns.id, type: tableColumns.type })
+    .from(tableColumns)
+    .where(inArray(tableColumns.id, [...nestedIds]))
+  const nestedCatalog = new Set(nestedColumns.filter((column) => catalogTypes.has(column.type)).map((column) => column.id))
+  for (const [columnId, refs] of nestedRefs) {
+    if (refs.some((id) => nestedCatalog.has(id))) found.add(columnId)
+  }
+  return found
+}
+
+function formulaReadsChange(
+  formula: { rowId: string; ast: unknown },
+  changes: FormulaTouch[],
+  wholeTables: Set<string>,
+) {
+  const refs = collectRefs(formula.ast as AstNode)
+  for (const ref of refs) {
+    if (ref.tableId && !ref.rowId && wholeTables.has(ref.tableId)) return true
+    for (const change of changes) {
+      if (ref.columnId !== change.columnId) continue
+      if (ref.rowId) {
+        if (ref.rowId === change.rowId) return true
+        continue
+      }
+      // A column ref with a table is every row of that column. A ref without a table is this formula's own row.
+      if (ref.tableId || formula.rowId === change.rowId) return true
+    }
+  }
+  return false
 }

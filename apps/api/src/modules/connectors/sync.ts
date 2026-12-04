@@ -28,6 +28,8 @@ import { assertTableDataEditable } from '../tables/resolve.js'
 import { notifySyncFailure } from '../rows/notices.js'
 import { rowDeleteRestriction } from '../rows/delete-guard.js'
 import { persistCell } from '../rows/cells.js'
+import { refreshDependentFormulas } from '../formulas/service.js'
+import { invalidateFormulaCacheForTable } from '../formulas/formula-cache.js'
 import { advanceRowVersion } from '../rows/versions.js'
 import { fetchConnectorPayload, type ConnectorAuthConfig } from './fetch.js'
 import { connectorApiKey } from './service.js'
@@ -161,6 +163,7 @@ async function syncBinding(
   const seenKeys = new Set<string>()
   let imported = 0
   let updated = 0
+  const touched: { columnId: string; rowId: string }[] = []
   const [last] = await db
     .select({ position: tableRows.position })
     .from(tableRows)
@@ -195,13 +198,15 @@ async function syncBinding(
             )
             .limit(1)
           if (link) {
-            await writeMappedCells(
-              tx,
-              table.id,
-              link.rowId,
-              columns,
-              columnMap,
-              mapped,
+            touched.push(
+              ...(await writeMappedCells(
+                tx,
+                table.id,
+                link.rowId,
+                columns,
+                columnMap,
+                mapped,
+              )),
             )
             await tx
               .update(connectorRowLinks)
@@ -226,13 +231,15 @@ async function syncBinding(
             createdBy: actor?.id ?? null,
           })
           .returning()
-        await writeMappedCells(
-          tx,
-          table.id,
-          row.id,
-          columns,
-          columnMap,
-          mapped,
+        touched.push(
+          ...(await writeMappedCells(
+            tx,
+            table.id,
+            row.id,
+            columns,
+            columnMap,
+            mapped,
+          )),
         )
         if (externalKey && syncMode === 'upsert') {
           await tx
@@ -258,6 +265,17 @@ async function syncBinding(
       updatedAt: new Date(),
     })
     .where(eq(tableConnectorBindings.id, binding.id))
+  if (actor) {
+    await refreshDependentFormulas(
+      db,
+      actor,
+      touched.map((cell) => ({ tableId: table.id, columnId: cell.columnId, rowId: cell.rowId })),
+      [table.id],
+      { publish: false },
+    )
+  } else if (touched.length > 0 || deleted > 0) {
+    await invalidateFormulaCacheForTable(db, table.id)
+  }
   return { imported, updated, deleted }
 }
 
@@ -269,7 +287,7 @@ async function writeMappedCells(
   columnMap: Record<string, string>,
   mapped: Record<string, string>,
 ) {
-  const touched: string[] = []
+  const touched: { columnId: string; rowId: string }[] = []
   for (const [fieldKey, columnId] of Object.entries(columnMap)) {
     const column = columns.find((item) => item.id === columnId)
     if (!column || column.type === 'formula' || column.type === 'row_id') continue
@@ -279,7 +297,7 @@ async function writeMappedCells(
       await db
         .delete(tableCells)
         .where(and(eq(tableCells.rowId, rowId), eq(tableCells.columnId, columnId)))
-      touched.push(columnId)
+      touched.push({ columnId, rowId })
       continue
     }
     await persistCell(db, {
@@ -291,11 +309,17 @@ async function writeMappedCells(
       formatRules: [],
       mode: 'replace',
     })
-    touched.push(columnId)
+    touched.push({ columnId, rowId })
   }
-  if (touched.length === 0) return
-  const version = await advanceRowVersion(db, rowId, null, touched)
+  if (touched.length === 0) return touched
+  const version = await advanceRowVersion(
+    db,
+    rowId,
+    null,
+    touched.map((cell) => cell.columnId),
+  )
   if (version.status !== 'saved') throw new Error('Could not record the synced row version')
+  return touched
 }
 
 async function applyRetention(

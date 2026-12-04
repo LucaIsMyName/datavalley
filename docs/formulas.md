@@ -213,7 +213,7 @@ YEAR(TODAY())
 NOW()
 ```
 
-A formula that calls `TODAY` or `NOW`, including through another formula, includes the UTC date in its cache key, so the value moves on to the next day without another cell edit. Saving a cell returns that row's formula values on the response, so the open table can show them without loading every page again.
+Saving a cell stores the formula results that depend on it. The grid, filters, sorts, and automations read that stored value. A formula that calls `TODAY` or `NOW`, including through another formula, still includes the UTC date in its cache check, so the value moves on to the next day without another cell edit. Saving a cell returns that row's formula values on the response, so the open table can show them without loading every page again.
 
 ### Text
 

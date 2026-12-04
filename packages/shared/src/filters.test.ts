@@ -16,10 +16,10 @@ describe('filterOperatorsFor', () => {
     expect(filterOperatorsFor('user')).toEqual(filterOperatorsFor('status'))
   })
 
-  it('limits computed columns to empty checks and leaves text wide', () => {
-    expect(filterOperatorsFor('formula')).toEqual(['empty', 'not_empty'])
+  it('filters formula text and limits other computed columns to empty checks', () => {
+    expect(filterOperatorsFor('formula')).toEqual(filterOperatorsFor('text'))
     expect(filterOperatorsFor('lookup')).toEqual(filterOperatorsFor('media'))
-    expect(filterOperatorsFor('row_id')).toEqual(filterOperatorsFor('formula'))
+    expect(filterOperatorsFor('row_id')).toEqual(['empty', 'not_empty'])
     expect(filterOperatorsFor('text')).toEqual([
       'eq',
       'neq',

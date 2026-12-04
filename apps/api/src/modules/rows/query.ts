@@ -4,6 +4,13 @@ import type { AppDatabase } from '../../database/client.js'
 import { badRequest } from '../../errors.js'
 import { operatorsFor, type ColumnShape } from '../../column-types/index.js'
 
+export type FormulaQueryScope = {
+  hidesRows: boolean
+  permissionHash: string
+}
+
+const openFormulaScope: FormulaQueryScope = { hidesRows: false, permissionHash: '' }
+
 export type SortSpec = { columnId: string; direction: 'asc' | 'desc' }
 
 type Cursor = {
@@ -47,6 +54,7 @@ function dateSortField(column: ColumnShape): SQL {
 }
 
 function sortSql(column: ColumnShape): SQL {
+  if (column.type === 'formula') return sql`fv.sort_text`
   if (column.type === 'number' || column.type === 'currency') return sql`sc.value_number`
   if (column.type === 'datetime' || column.type === 'date') return dateSortField(column)
   if (column.type === 'checkbox') return sql`sc.value_bool::text`
@@ -57,15 +65,120 @@ function sortSql(column: ColumnShape): SQL {
   return sql`sc.value_text`
 }
 
+function sortJoin(column: ColumnShape, scope: FormulaQueryScope): SQL {
+  if (column.type !== 'formula') {
+    return sql`LEFT JOIN table_cells sc ON sc.row_id = r.id AND sc.column_id = ${column.id}::uuid`
+  }
+  return sql`LEFT JOIN LATERAL (
+    SELECT CASE
+      WHEN jsonb_typeof(fc.result) = 'number' THEN to_char((fc.result #>> '{}')::numeric, '000000000000000.0000')
+      WHEN jsonb_typeof(fc.result) = 'string' THEN fc.result #>> '{}'
+      WHEN jsonb_typeof(fc.result) = 'boolean' THEN fc.result #>> '{}'
+      WHEN jsonb_typeof(fc.result) = 'object' THEN fc.result->>'error'
+      WHEN jsonb_typeof(fc.result) = 'array' THEN fc.result::text
+      ELSE NULL
+    END AS sort_text
+    FROM formulas f
+    JOIN formula_cache fc
+      ON fc.formula_id = f.id
+     AND fc.row_id = r.id
+     AND fc.permission_hash = ${formulaPermission(scope)}
+    WHERE f.column_id = ${column.id}::uuid
+      AND f.row_id = r.id
+    LIMIT 1
+  ) fv ON TRUE`
+}
+
 function bindSort(column: ColumnShape, value: string): SQL {
+  if (column.type === 'formula') return sql`${value}`
   if (column.type === 'number' || column.type === 'currency') return sql`${value}::numeric`
   if (dateColumnIncludesTime(column) && !column.config.range) return sql`${value}::timestamptz`
   return sql`${value}`
 }
 
-function compileCondition(condition: FilterCondition, columns: Map<string, ColumnShape>): SQL | null {
+function formulaPermission(scope: FormulaQueryScope): SQL {
+  return sql`CASE WHEN ${scope.hidesRows} OR f.crosses_tables THEN ${scope.permissionHash} ELSE '' END`
+}
+
+function formulaValueText(columnId: string, scope: FormulaQueryScope): SQL {
+  return sql`(
+    SELECT CASE jsonb_typeof(fc.result)
+      WHEN 'number' THEN fc.result #>> '{}'
+      WHEN 'string' THEN fc.result #>> '{}'
+      WHEN 'boolean' THEN fc.result #>> '{}'
+      WHEN 'object' THEN fc.result->>'error'
+      WHEN 'array' THEN fc.result::text
+      ELSE NULL
+    END
+    FROM formulas f
+    JOIN formula_cache fc
+      ON fc.formula_id = f.id
+     AND fc.row_id = r.id
+     AND fc.permission_hash = ${formulaPermission(scope)}
+    WHERE f.column_id = ${columnId}::uuid
+      AND f.row_id = r.id
+    LIMIT 1
+  )`
+}
+
+function formulaFilled(columnId: string, scope: FormulaQueryScope): SQL {
+  return sql`EXISTS (
+    SELECT 1
+    FROM formulas f
+    JOIN formula_cache fc
+      ON fc.formula_id = f.id
+     AND fc.row_id = r.id
+     AND fc.permission_hash = ${formulaPermission(scope)}
+    WHERE f.column_id = ${columnId}::uuid
+      AND f.row_id = r.id
+      AND fc.result IS NOT NULL
+      AND fc.result <> 'null'::jsonb
+      AND fc.result <> '""'::jsonb
+  )`
+}
+
+function formulaCondition(column: ColumnShape, condition: FilterCondition, scope: FormulaQueryScope): SQL {
+  const id = column.id
+  if (condition.op === 'empty') return sql`NOT ${formulaFilled(id, scope)}`
+  if (condition.op === 'not_empty') return formulaFilled(id, scope)
+  const text = formulaValueText(id, scope)
+  const raw = String(condition.value ?? '')
+  const rawTo = String(condition.valueTo ?? '')
+  const numeric = raw.trim() !== '' && Number.isFinite(Number(raw))
+  const numericTo = rawTo.trim() !== '' && Number.isFinite(Number(rawTo))
+  const number = sql`CASE WHEN ${text} ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN ${text}::numeric ELSE NULL END`
+  if (condition.op === 'eq' && numeric) return sql`(${number} = ${raw}::numeric OR ${text} = ${raw})`
+  if (condition.op === 'neq' && numeric) return sql`((${number} IS NOT NULL AND ${number} <> ${raw}::numeric) OR (${number} IS NULL AND ${text} IS NOT NULL AND ${text} <> ${raw}))`
+  if (condition.op === 'gt' && numeric) return sql`${number} > ${raw}::numeric`
+  if (condition.op === 'lt' && numeric) return sql`${number} < ${raw}::numeric`
+  if (condition.op === 'between' && numeric && numericTo) return sql`${number} >= ${raw}::numeric AND ${number} <= ${rawTo}::numeric`
+  const compared = comparisonText(condition, text)
+  if (!compared) throw badRequest('That filter is not available for a formula column')
+  return sql`${text} IS NOT NULL AND ${compared}`
+}
+
+function comparisonText(condition: FilterCondition, field: SQL): SQL | null {
+  const value = condition.value
+  const valueTo = condition.valueTo
+  if (condition.op === 'eq') return sql`${field} = ${String(value ?? '')}`
+  if (condition.op === 'neq') return sql`${field} <> ${String(value ?? '')}`
+  if (condition.op === 'contains') return sql`${field} ILIKE ${'%' + escapeLike(String(value ?? '')) + '%'} ESCAPE '\\'`
+  if (condition.op === 'not_contains') return sql`${field} NOT ILIKE ${'%' + escapeLike(String(value ?? '')) + '%'} ESCAPE '\\'`
+  if (condition.op === 'starts_with') return sql`${field} ILIKE ${escapeLike(String(value ?? '')) + '%'} ESCAPE '\\'`
+  if (condition.op === 'ends_with') return sql`${field} ILIKE ${'%' + escapeLike(String(value ?? ''))} ESCAPE '\\'`
+  if (condition.op === 'gt') return sql`${field} > ${String(value ?? '')}`
+  if (condition.op === 'lt') return sql`${field} < ${String(value ?? '')}`
+  if (condition.op === 'between') return sql`${field} >= ${String(value ?? '')} AND ${field} <= ${String(valueTo ?? '')}`
+  return null
+}
+
+function compileCondition(condition: FilterCondition, columns: Map<string, ColumnShape>, scope: FormulaQueryScope): SQL | null {
   const column = columns.get(condition.columnId)
   if (!column) throw badRequest('Unknown filter column')
+  if (column.type === 'formula') {
+    if (!operatorsFor(column.type).includes(condition.op)) throw badRequest('That filter is not available for a formula column')
+    return formulaCondition(column, condition, scope)
+  }
   if (!operatorsFor(column.type).includes(condition.op)) return null
   const id = column.id
   if (condition.op === 'empty') {
@@ -129,10 +242,10 @@ function comparison(column: ColumnShape, condition: FilterCondition): SQL | null
   return text(sql`c.value_text`)
 }
 
-function compileNode(filter: FilterNode, columns: Map<string, ColumnShape>): SQL | null {
+function compileNode(filter: FilterNode, columns: Map<string, ColumnShape>, scope: FormulaQueryScope): SQL | null {
   if (isFilterGroup(filter)) {
     const parts = filter.conditions.flatMap((condition) => {
-      const compiled = compileNode(condition, columns)
+      const compiled = compileNode(condition, columns, scope)
       return compiled ? [compiled] : []
     })
     if (parts.length === 0) return null
@@ -140,12 +253,16 @@ function compileNode(filter: FilterNode, columns: Map<string, ColumnShape>): SQL
       ? sql`(${sql.join(parts, sql` AND `)})`
       : sql`(${sql.join(parts, sql` OR `)})`
   }
-  return compileCondition(filter, columns)
+  return compileCondition(filter, columns, scope)
 }
 
-function compileFilter(filter: FilterNode | null | undefined, columns: Map<string, ColumnShape>): SQL {
+function compileFilter(
+  filter: FilterNode | null | undefined,
+  columns: Map<string, ColumnShape>,
+  scope: FormulaQueryScope = openFormulaScope,
+): SQL {
   if (!filter) return sql`TRUE`
-  return compileNode(filter, columns) ?? sql`TRUE`
+  return compileNode(filter, columns, scope) ?? sql`TRUE`
 }
 
 function keyset(cursor: Cursor | null, sort: { column: ColumnShape; direction: 'asc' | 'desc' } | null): SQL {
@@ -174,6 +291,7 @@ export async function queryRows(
     sort?: SortSpec | null
     filter?: FilterNode | null
     q?: string | null
+    formulaScope?: FormulaQueryScope
   },
 ) {
   const limit = Math.min(Math.max(input.limit, 1), 100)
@@ -181,7 +299,8 @@ export async function queryRows(
   const sortColumn = input.sort ? columns.get(input.sort.columnId) : undefined
   if (input.sort && !sortColumn) throw badRequest('Unknown sort column')
   const cursor = input.cursor ? decodeCursor(input.cursor) : null
-  const filter = compileFilter(input.filter, columns)
+  const scope = input.formulaScope ?? openFormulaScope
+  const filter = compileFilter(input.filter, columns, scope)
   const search = input.q?.trim()
     ? sql`EXISTS (
         SELECT 1 FROM table_cells qc
@@ -197,9 +316,7 @@ export async function queryRows(
   const order = sortColumn
     ? sql`${sortSql(sortColumn)} ${sql.raw(input.sort?.direction === 'desc' ? 'DESC' : 'ASC')} NULLS LAST, r.position ASC, r.id ASC`
     : sql`r.position ASC, r.id ASC`
-  const join = sortColumn
-    ? sql`LEFT JOIN table_cells sc ON sc.row_id = r.id AND sc.column_id = ${sortColumn.id}::uuid`
-    : sql``
+  const join = sortColumn ? sortJoin(sortColumn, scope) : sql``
   const rows = await many<{ id: string; position: string; version: number; color: string | null; row_number: number | null; sort_value: string | null }>(
     db,
     sql`SELECT r.id, r.position, r.version::int AS version, r.color, r.row_number::int AS row_number, ${sortColumn ? sortSql(sortColumn) : sql`NULL`} AS sort_value
@@ -333,12 +450,13 @@ export async function footerColumns(
     subjectType: string
     subjectId: string
     filter?: FilterNode | null
+    formulaScope?: FormulaQueryScope
   },
 ) {
   const result: Record<string, ReturnType<typeof footerColumnStats>> = {}
   if (input.columns.length === 0) return result
   const catalog = new Map(input.catalog.map((column) => [column.id, column]))
-  const filter = compileFilter(input.filter, catalog)
+  const filter = compileFilter(input.filter, catalog, input.formulaScope ?? openFormulaScope)
   const denied = rowViewDenied(input.subjectType, input.subjectId)
   const ids = uuidList(input.columns.map((column) => column.id))
   const rows = await many<FooterStatRow>(
@@ -435,11 +553,12 @@ export async function groupSummary(
     subjectType: string
     subjectId: string
     filter?: FilterNode | null
+    formulaScope?: FormulaQueryScope
   },
 ) {
   if (!isChartDimensionType(input.dimension.type)) throw badRequest('That column cannot group a chart')
   const catalog = new Map(input.columns.map((column) => [column.id, column]))
-  const filter = compileFilter(input.filter, catalog)
+  const filter = compileFilter(input.filter, catalog, input.formulaScope ?? openFormulaScope)
   const denied = rowViewDenied(input.subjectType, input.subjectId)
   const dimension = dimensionFrom(input.dimension)
   const values = input.values.filter((column) => column.type === 'number' || column.type === 'currency').slice(0, 12)

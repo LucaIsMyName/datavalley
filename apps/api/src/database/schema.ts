@@ -408,6 +408,8 @@ export const formulas = pgTable(
     canonical: text('canonical').notNull(),
     ast: jsonb('ast').notNull(),
     crossesTables: boolean('crosses_tables').notNull().default(false),
+    // Clock formulas stay on the read-time cache check so TODAY and NOW move to the next UTC day.
+    usesClock: boolean('uses_clock').notNull().default(false),
     ...timestamps,
   },
   (table) => [uniqueIndex('formulas_column_row_idx').on(table.columnId, table.rowId)],

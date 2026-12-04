@@ -24,6 +24,7 @@ import {
   userRecentItems,
   userTableState,
 } from '../../database/schema.js'
+import { invalidateFormulaCacheForColumns, invalidateFormulaCacheForTable } from '../formulas/formula-cache.js'
 import {
   columnTypeIds,
   defaultColumnIcon,
@@ -1313,6 +1314,7 @@ export async function updateTag(
     .where(and(eq(tableTags.id, tagId), eq(tableTags.tableId, tableId)))
     .returning()
   if (!tag) throw notFound()
+  if (patch.name) await invalidateFormulaCacheForTable(db, tableId)
   await publishTableSignal(db, subject.id, tableId, 'columns.changed')
   return tag
 }
@@ -1452,6 +1454,7 @@ export async function updateColumnOption(
     .where(and(eq(columnOptions.id, optionId), eq(columnOptions.columnId, columnId)))
     .returning()
   if (!option) throw notFound()
+  if (patch.label) await invalidateFormulaCacheForColumns(db, [columnId])
   await publishTableSignal(db, subject.id, column.tableId, 'columns.changed')
   return option
 }
@@ -1495,6 +1498,7 @@ export async function deleteColumnOption(
     resourceId: columnId,
     metadata: { optionId, label: current.label },
   })
+  await invalidateFormulaCacheForColumns(db, [columnId])
   await publishTableSignal(db, subject.id, column.tableId, 'columns.changed')
   await publishTableSignal(db, subject.id, column.tableId, 'rows.changed')
   return { ok: true }
@@ -1527,6 +1531,7 @@ export async function updateStatus(
     .where(and(eq(tableStatuses.id, statusId), eq(tableStatuses.tableId, tableId)))
     .returning()
   if (!status) throw notFound()
+  if (patch.name) await invalidateFormulaCacheForTable(db, tableId)
   await publishTableSignal(db, subject.id, tableId, 'columns.changed')
   return status
 }

@@ -116,19 +116,26 @@ describe('row query', () => {
     expect(stored).toHaveLength(3)
   })
 
-  it('skips filters the query cannot apply and keeps the rest', async () => {
+  it('applies a formula filter and still skips a lookup filter it cannot run', async () => {
     const formulaId = '00000000-0000-4000-8000-000000000001'
+    const lookupId = '00000000-0000-4000-8000-000000000002'
     const columns = [
       { id: textId, name: 'Name', type: 'text', config: {} },
       { id: numberId, name: 'Amount', type: 'number', config: {} },
       { id: formulaId, name: 'Total', type: 'formula', config: {} },
+      { id: lookupId, name: 'Lookup', type: 'lookup', config: {} },
     ]
     const base = { tableId, columns, subjectType: 'user' as const, subjectId, limit: 10 }
-    const skipped = await queryRows(db, {
+    const formula = await queryRows(db, {
       ...base,
       filter: { op: 'contains', columnId: formulaId, value: 'nope' },
     })
-    expect(skipped.rows).toHaveLength(3)
+    expect(formula.rows).toHaveLength(0)
+    const lookup = await queryRows(db, {
+      ...base,
+      filter: { op: 'contains', columnId: lookupId, value: 'nope' },
+    })
+    expect(lookup.rows).toHaveLength(3)
     const mixed = await queryRows(db, {
       ...base,
       filter: {
@@ -139,7 +146,7 @@ describe('row query', () => {
         ],
       },
     })
-    expect(mixed.rows).toHaveLength(1)
+    expect(mixed.rows).toHaveLength(0)
     await expect(
       queryRows(db, {
         ...base,

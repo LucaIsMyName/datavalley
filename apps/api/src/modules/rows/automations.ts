@@ -8,9 +8,10 @@ import {
   type FlowEdge,
   type FlowField,
 } from '@datavalley/shared'
-import { and, eq } from 'drizzle-orm'
 import type { AppDatabase } from '../../database/client.js'
-import { projects, relationRecords, tableCells, tableRows, tableStatuses, tableTags } from '../../database/schema.js'
+import { and, eq, inArray } from 'drizzle-orm'
+import { formulas, projects, relationRecords, tableCells, tableRows, tableStatuses, tableTags } from '../../database/schema.js'
+import { evaluateFormulasForRows } from '../formulas/service.js'
 import { readCell } from '../../column-types/index.js'
 import { AppError } from '../../errors.js'
 import type { Subject } from '../../security/subject.js'
@@ -37,7 +38,7 @@ type Walk = {
 
 export async function runProjectAutomations(
   db: AppDatabase,
-  _subject: Subject,
+  subject: Subject,
   table: { id: string; name: string; projectId: string },
   columns: LoadedColumn[],
   changes: StageChange[],
@@ -61,7 +62,7 @@ export async function runProjectAutomations(
   const today = new Date().toISOString().slice(0, 10)
   for (const rowId of [...new Set(relevant.map((change) => change.rowId))]) {
     const rowChanges = relevant.filter((change) => change.rowId === rowId)
-    const current = await readRow(db, columns, rowId)
+    const current = await readRow(db, subject, columns, rowId)
     const before = { ...current }
     for (const change of rowChanges) before[change.columnId] = change.before
     for (const flow of flows) {
@@ -233,7 +234,7 @@ async function linkedRow(db: AppDatabase, column: LoadedColumn, sourceRowId: str
   return hit?.id ?? null
 }
 
-async function readRow(db: AppDatabase, columns: LoadedColumn[], rowId: string) {
+async function readRow(db: AppDatabase, subject: Subject, columns: LoadedColumn[], rowId: string) {
   const cells = await db.select().from(tableCells).where(eq(tableCells.rowId, rowId))
   const current: Record<string, unknown> = {}
   for (const column of columns) {
@@ -250,6 +251,25 @@ async function readRow(db: AppDatabase, columns: LoadedColumn[], rowId: string) 
           }
         : undefined,
     )
+  }
+  const formulaColumns = columns.filter((column) => column.type === 'formula')
+  if (formulaColumns.length === 0) return current
+  const stored = await db
+    .select()
+    .from(formulas)
+    .where(
+      and(
+        eq(formulas.rowId, rowId),
+        inArray(
+          formulas.columnId,
+          formulaColumns.map((column) => column.id),
+        ),
+      ),
+    )
+  const values = await evaluateFormulasForRows(db, subject, stored)
+  for (const column of formulaColumns) {
+    const value = values.get(`${rowId}:${column.id}`)
+    if (value !== undefined) current[column.id] = value
   }
   return current
 }
