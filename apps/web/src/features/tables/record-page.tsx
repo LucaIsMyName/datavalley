@@ -150,6 +150,7 @@ export function RecordPage() {
           id: string
           columnName: string
           actorName: string | null
+          origin?: string
           before: string
           after: string
           createdAt: string
@@ -414,7 +415,9 @@ export function RecordPage() {
                           <tr key={entry.id} className="border-t border-border">
                             <td className="h-11 max-w-0 px-2">
                               <span className="block truncate">
-                                {entry.actorName ?? t('fieldHistorySomeone')}
+                                {entry.origin === 'automation'
+                                  ? t('fieldHistoryAutomation')
+                                  : (entry.actorName ?? t('fieldHistorySomeone'))}
                               </span>
                             </td>
                             <td className="h-11 max-w-0 px-2">

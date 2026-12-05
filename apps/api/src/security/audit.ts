@@ -11,16 +11,19 @@ export async function writeAudit(
     resourceId?: string | null
     metadata?: Record<string, unknown>
     ip?: string | null
+    actorType?: string
+    source?: string
   },
 ) {
+  const actorType = entry.actorType ?? subject?.kind ?? 'anonymous'
   await db.insert(auditLogs).values({
-    actorId: subject?.id ?? null,
-    actorType: subject?.kind ?? 'anonymous',
+    actorId: actorType === 'automation' ? null : (subject?.id ?? null),
+    actorType,
     action: entry.action,
     resourceType: entry.resourceType,
     resourceId: entry.resourceId ?? null,
     metadata: entry.metadata ?? {},
-    source: subject?.source ?? 'web',
+    source: entry.source ?? subject?.source ?? 'web',
     ip: entry.ip ?? null,
   })
 }

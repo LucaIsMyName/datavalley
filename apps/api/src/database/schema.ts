@@ -323,6 +323,7 @@ export const fieldHistory = pgTable('field_history', {
     .notNull()
     .references(() => tableColumns.id, { onDelete: 'cascade' }),
   actorId: uuid('actor_id').references(() => users.id, { onDelete: 'set null' }),
+  origin: text('origin').notNull().default('user'),
   beforeText: text('before_text').notNull().default(''),
   afterText: text('after_text').notNull().default(''),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),

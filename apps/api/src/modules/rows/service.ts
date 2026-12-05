@@ -7,6 +7,7 @@ import {
   toCsv,
   type FilterNode,
   type FormatRule,
+  type Grant,
 } from '@datavalley/shared'
 import type { Env } from '../../config/env.js'
 import type { AppDatabase } from '../../database/client.js'
@@ -135,6 +136,61 @@ async function assertRow(
   return { row, table, grants }
 }
 
+type CellWriter = 'caller' | 'automation'
+
+function columnEditable(
+  subject: Subject,
+  grants: Grant[],
+  table: { id: string; projectId: string },
+  columnId: string,
+) {
+  return allows(subject, grants, 'edit', {
+    type: 'column',
+    id: columnId,
+    parents: { table: table.id, project: table.projectId },
+  })
+}
+
+function assertColumnEdit(
+  subject: Subject,
+  grants: Grant[],
+  table: { id: string; projectId: string },
+  columnId: string,
+) {
+  if (!columnEditable(subject, grants, table, columnId)) throw notFound()
+}
+
+function rowViewable(
+  subject: Subject,
+  grants: Grant[],
+  rowId: string,
+  table: { id: string; projectId: string },
+) {
+  return allows(subject, grants, 'view', {
+    type: 'row',
+    id: rowId,
+    parents: { table: table.id, project: table.projectId },
+  })
+}
+
+async function recordAutomationWrite(
+  db: AppDatabase,
+  subject: Subject,
+  tableId: string,
+  rowId: string,
+  columnIds: string[],
+) {
+  if (columnIds.length === 0) return
+  await writeAudit(db, null, {
+    action: 'automation.write',
+    resourceType: 'row',
+    resourceId: rowId,
+    metadata: { tableId, columnIds, triggeredBy: subject.id },
+    actorType: 'automation',
+    source: 'automation',
+  })
+}
+
 async function cellsFor(db: AppDatabase, rowIds: string[], columnIds?: string[]) {
   if (rowIds.length === 0) return []
   if (columnIds && columnIds.length === 0) return []
@@ -234,8 +290,30 @@ async function catalogLabels(
   return displayLabels(db, columns, records)
 }
 
+async function viewableRowIds(db: AppDatabase, subject: Subject, rowIds: string[]) {
+  if (rowIds.length === 0) return []
+  const stored = await db.select().from(tableRows).where(inArray(tableRows.id, rowIds))
+  const tableIds = [...new Set(stored.map((row) => row.tableId))]
+  const storedTables = tableIds.length
+    ? await db
+        .select({ id: tables.id, projectId: tables.projectId })
+        .from(tables)
+        .where(inArray(tables.id, tableIds))
+    : []
+  const byTable = new Map(storedTables.map((table) => [table.id, table]))
+  const grants = await resolveGrants(db, subject)
+  return stored
+    .filter((row) => {
+      const table = byTable.get(row.tableId)
+      if (!table) return false
+      return rowViewable(subject, grants, row.id, table)
+    })
+    .map((row) => row.id)
+}
+
 async function attachRelationLabels<T extends { cells: Record<string, unknown> }>(
   db: AppDatabase,
+  subject: Subject,
   columns: { id: string; type: string }[],
   rows: T[],
 ) {
@@ -247,7 +325,7 @@ async function attachRelationLabels<T extends { cells: Record<string, unknown> }
       if (typeof id === 'string' && id) ids.push(id)
     }
   }
-  const titles = await recordTitles(db, [...new Set(ids)])
+  const titles = await recordTitles(db, await viewableRowIds(db, subject, [...new Set(ids)]))
   for (const row of rows) {
     const labels: Record<string, { rowId: string; title: string }> = {}
     for (const column of columns) {
@@ -276,6 +354,7 @@ async function presentRowRecord(
   const stored = await cellsFor(db, [rowId], visible.map((column) => column.id))
   const [presented] = await attachRelationLabels(
     db,
+    subject,
     visible,
     await attachFormulaValues(
       db,
@@ -565,6 +644,7 @@ export async function listRows(
   )
   const rows = await attachRelationLabels(
     db,
+    subject,
     columns,
     await attachFormulaValues(
       db,
@@ -629,7 +709,8 @@ async function writeCell(
   rowId: string,
   column: LoadedColumn,
   value: unknown,
-  background?: string | null,
+  background: string | null | undefined,
+  access: { subject: Subject; requireTargetView: boolean },
 ) {
   const [existing] = await db
     .select()
@@ -655,7 +736,7 @@ async function writeCell(
     formatRules: rules,
     mode: 'upsert',
   })
-  if (parsed && column.type === 'relation') await syncRelation(db, column, rowId, parsed)
+  if (parsed && column.type === 'relation') await syncRelation(db, column, rowId, parsed, access)
 }
 
 async function setBackground(
@@ -737,6 +818,7 @@ async function syncRelation(
   column: LoadedColumn,
   rowId: string,
   parsed: CellWrite,
+  access: { subject: Subject; requireTargetView: boolean },
 ) {
   const relationId = String(column.config.relationId ?? '')
   if (!relationId) return
@@ -744,7 +826,11 @@ async function syncRelation(
   if (!relation) throw badRequest('Relation is missing')
   const targetId = (parsed.valueJsonb as { rowId?: string } | null)?.rowId
   if (!targetId) return
-  const [target] = await db.select().from(tableRows).where(eq(tableRows.id, targetId)).limit(1)
+  const target = access.requireTargetView
+    ? (await assertRow(db, access.subject, targetId, 'view')).row
+    : (
+        await db.select().from(tableRows).where(eq(tableRows.id, targetId)).limit(1)
+      )[0]
   if (!target || target.tableId !== relation.toTableId) throw notFound()
   if (relation.cardinality === 'many_to_one' || relation.cardinality === 'one_to_one') {
     await db
@@ -825,10 +911,12 @@ export async function createRow(
   runAutomations = true,
   automationScope: 'all' | 'local' = 'all',
   refreshFormulas = true,
+  writer: CellWriter = 'caller',
 ) {
   const table = await requireEditableTable(db, subject, tableId, 'edit')
   const dataTableId = table.mirrorOfTableId ?? table.id
   const columns = await loadColumns(db, dataTableId)
+  const grants = writer === 'caller' ? await resolveGrants(db, subject) : []
   const position = await rowPosition(db, dataTableId, placement)
   const row = await db.transaction(async (tx) => {
     const [numbered] = await tx
@@ -848,6 +936,7 @@ export async function createRow(
     for (const [columnId, value] of Object.entries(cells)) {
       const column = columns.find((item) => item.id === columnId)
       if (!column || !isWritable(column.type)) throw badRequest('Unknown column')
+      if (writer === 'caller') assertColumnEdit(subject, grants, { id: dataTableId, projectId: table.projectId }, column.id)
       await assertReferences(
         tx,
         subject,
@@ -856,7 +945,10 @@ export async function createRow(
         column,
         value,
       )
-      await writeCell(tx, dataTableId, created.id, column, value)
+      await writeCell(tx, dataTableId, created.id, column, value, undefined, {
+        subject,
+        requireTargetView: writer === 'caller',
+      })
     }
     return created
   })
@@ -870,13 +962,16 @@ export async function createRow(
     )
   }
   if (notify) await publishTableSignal(db, subject.id, table.id, 'rows.changed')
+  const columnIds = Object.keys(cells)
   await recordCellHistory(
     db,
-    subject.kind === 'user' ? subject.id : null,
+    writer === 'automation' ? null : subject.kind === 'user' ? subject.id : null,
     dataTableId,
     columns,
-    Object.keys(cells).map((columnId) => ({ rowId: row.id, columnId, before: null, after: cells[columnId] })),
+    columnIds.map((columnId) => ({ rowId: row.id, columnId, before: null, after: cells[columnId] })),
+    writer === 'automation' ? 'automation' : 'user',
   )
+  if (writer === 'automation') await recordAutomationWrite(db, subject, dataTableId, row.id, columnIds)
   await announceAssignments(
     db,
     env,
@@ -957,15 +1052,7 @@ export async function patchRow(
   for (const columnId of columnIds) {
     const column = columns.find((item) => item.id === columnId)
     if (!column) throw badRequest('Unknown column')
-    if (
-      !allows(subject, grants, 'edit', {
-        type: 'column',
-        id: column.id,
-        parents: { table: table.id, project: table.projectId },
-      })
-    ) {
-      throw notFound()
-    }
+    assertColumnEdit(subject, grants, table, column.id)
   }
   const previousValues = await previousCellValues(
     db,
@@ -1011,7 +1098,7 @@ export async function patchRow(
         column,
         value,
       )
-      await writeCell(tx, table.id, row.id, column, value)
+      await writeCell(tx, table.id, row.id, column, value, undefined, { subject, requireTargetView: true })
     }
     for (const [columnId, background] of Object.entries(input.backgrounds ?? {})) {
       const column = columns.find((item) => item.id === columnId)
@@ -1058,6 +1145,7 @@ export async function patchRow(
   const visible = await visibleColumns(db, subject, table.id, table.projectId, columns)
   const [presented] = await attachRelationLabels(
     db,
+    subject,
     visible,
     await attachFormulaValues(
       db,
@@ -1162,15 +1250,7 @@ export async function bulkPatch(
     for (const columnId of Object.keys(update.cells)) {
       const column = columnById.get(columnId)
       if (!column) throw badRequest('Unknown column')
-      if (
-        !allows(subject, grants, 'edit', {
-          type: 'column',
-          id: column.id,
-          parents: { table: dataTableId, project: table.projectId },
-        })
-      ) {
-        throw notFound()
-      }
+      assertColumnEdit(subject, grants, { id: dataTableId, projectId: table.projectId }, column.id)
     }
   }
   const previousValues = await previousCellValues(
@@ -1199,7 +1279,10 @@ export async function bulkPatch(
       for (const [columnId, value] of Object.entries(update.cells)) {
         const column = columnById.get(columnId)!
         await assertReferences(database, subject, dataTableId, table.projectId, column, value)
-        await writeCell(database, dataTableId, row.id, column, value)
+        await writeCell(database, dataTableId, row.id, column, value, undefined, {
+          subject,
+          requireTargetView: true,
+        })
       }
     }
   })
@@ -1223,6 +1306,7 @@ export async function bulkPatch(
   const visible = await visibleColumns(db, subject, dataTableId, table.projectId, columns)
   const presented = await attachRelationLabels(
     db,
+    subject,
     visible,
     await attachFormulaValues(
       db,
@@ -1274,6 +1358,7 @@ export async function bulkPatch(
   return settled
 }
 
+/** Trusted project write. Column denies on the person who triggered the flow do not apply. */
 async function writeAutomationCells(
   db: AppDatabase,
   subject: Subject,
@@ -1282,21 +1367,39 @@ async function writeAutomationCells(
   cells: Record<string, unknown>,
 ) {
   const columns = await loadColumns(db, tableId)
-  for (const [columnId, value] of Object.entries(cells)) {
+  const writes = Object.entries(cells).flatMap(([columnId, value]) => {
     const column = columns.find((item) => item.id === columnId)
-    if (!column) continue
-    await writeCell(db, tableId, rowId, column, value)
-  }
-  await advanceRowVersion(
+    return column ? [{ column, value }] : []
+  })
+  if (writes.length === 0) return
+  const previous = await previousCellValues(
     db,
-    rowId,
-    null,
-    Object.keys(cells).filter((columnId) => columns.some((item) => item.id === columnId)),
+    columns,
+    writes.map(({ column }) => ({ rowId, columnId: column.id })),
   )
+  for (const { column, value } of writes) {
+    await writeCell(db, tableId, rowId, column, value, undefined, { subject, requireTargetView: false })
+  }
+  const columnIds = writes.map(({ column }) => column.id)
+  await advanceRowVersion(db, rowId, null, columnIds)
+  await recordCellHistory(
+    db,
+    null,
+    tableId,
+    columns,
+    writes.map(({ column, value }) => ({
+      rowId,
+      columnId: column.id,
+      before: previous.get(`${rowId}:${column.id}`) ?? null,
+      after: value,
+    })),
+    'automation',
+  )
+  await recordAutomationWrite(db, subject, tableId, rowId, columnIds)
   await refreshDependentFormulas(
     db,
     subject,
-    Object.keys(cells).map((columnId) => ({ tableId, columnId, rowId })),
+    columnIds.map((columnId) => ({ tableId, columnId, rowId })),
     [],
     { publish: false },
   )
@@ -1321,7 +1424,8 @@ async function followStageChanges(
       columns,
       changes,
       {
-        create: (tableId, cells) => createRow(db, subject, tableId, cells, {}, true, env, false),
+        create: (tableId, cells) =>
+          createRow(db, subject, tableId, cells, {}, true, env, false, 'all', true, 'automation'),
         update: (tableId, rowId, cells) => writeAutomationCells(db, subject, tableId, rowId, cells),
         onFailure: (rowId, columnId, message) => recordAutomationFailure(db, subject, table, rowId, columnId, message),
       },
@@ -1365,30 +1469,42 @@ export async function duplicateRows(
   tableId: string,
   rowIds: string[],
 ) {
-  await requireEditableTable(db, subject, tableId, 'edit')
+  const table = await requireEditableTable(db, subject, tableId, 'edit')
   const created: string[] = []
   const notes: Record<string, string> = {}
   const columns = await loadColumns(db, tableId)
+  const grants = await resolveGrants(db, subject)
+  const visible = await visibleColumns(db, subject, table.id, table.projectId, columns)
+  const copyable = new Set(
+    visible
+      .filter((column) => columnEditable(subject, grants, table, column.id))
+      .map((column) => column.id),
+  )
   const copied: FormulaTouch[] = []
   await db.transaction(async (tx) => {
     const database = tx
     for (const rowId of rowIds) {
-      const { row } = await assertRow(database, subject, rowId, 'view')
-      notes[row.id] = row.notes ?? ''
-      const cells = await cellsFor(database, [row.id])
+      const { row, table: source, grants: rowGrants } = await assertRow(database, subject, rowId, 'view')
+      const cells = await cellsFor(database, [row.id], [...copyable])
       const copy = await createRow(database, subject, tableId, {}, {}, false, undefined, true, 'all', false)
-      if (row.color || row.notes)
+      const canViewNotes = rowViewable(subject, rowGrants, row.id, source)
+      if (row.color || (canViewNotes && row.notes))
         await database
           .update(tableRows)
-          .set({ color: row.color, notes: row.notes })
+          .set({
+            ...(row.color ? { color: row.color } : {}),
+            ...(canViewNotes ? { notes: row.notes ?? '' } : {}),
+          })
           .where(eq(tableRows.id, copy.id))
+      if (canViewNotes) notes[row.id] = row.notes ?? ''
       for (const cell of cells) {
         const column = columns.find((item) => item.id === cell.columnId)
-        if (!column) continue
-        if (isWritable(column.type)) {
-          await writeCell(database, tableId, copy.id, column, readCell(column, cell), cell.background)
-          copied.push({ tableId, columnId: column.id, rowId: copy.id })
-        }
+        if (!column || !copyable.has(column.id) || !isWritable(column.type)) continue
+        await writeCell(database, tableId, copy.id, column, readCell(column, cell), cell.background, {
+          subject,
+          requireTargetView: true,
+        })
+        copied.push({ tableId, columnId: column.id, rowId: copy.id })
         if (storedRules(cell.formatRules).length > 0)
           await setCellFormats(
             database,
@@ -1419,15 +1535,7 @@ export async function fillDown(
   const column = columns.find((item) => item.id === input.columnId)
   if (!column) throw badRequest('Unknown column')
   const grants = await resolveGrants(db, subject)
-  if (
-    !allows(subject, grants, 'edit', {
-      type: 'column',
-      id: column.id,
-      parents: { table: dataTableId, project: table.projectId },
-    })
-  ) {
-    throw notFound()
-  }
+  assertColumnEdit(subject, grants, { id: dataTableId, projectId: table.projectId }, column.id)
   const { row: sourceRow } = await assertRow(db, subject, input.rowIds[0], 'view')
   if (sourceRow.tableId !== dataTableId) throw notFound()
   const source = await cellsFor(db, [sourceRow.id])
@@ -1445,7 +1553,10 @@ export async function fillDown(
         const current = await presentRowRecord(database, subject, dataTableId, table.projectId, row.id)
         throw versionConflict(undefined, { row: current, rowId: row.id })
       }
-      await writeCell(database, dataTableId, row.id, column, value)
+      await writeCell(database, dataTableId, row.id, column, value, undefined, {
+        subject,
+        requireTargetView: true,
+      })
     }
   })
   await refreshDependentFormulas(
@@ -1591,6 +1702,7 @@ export async function importCsv(
       created += slice.length
       chunks.push({ chunk })
     } catch (error) {
+      if (error instanceof AppError && error.status === 404) throw error
       chunks.push({ chunk, error: error instanceof Error ? error.message : 'Import failed' })
     }
   }

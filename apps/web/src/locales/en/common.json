@@ -216,6 +216,7 @@
   "fieldHistoryWhen": "When",
   "fieldHistoryEmpty": "No changes yet",
   "fieldHistorySomeone": "Someone",
+  "fieldHistoryAutomation": "Automation",
   "mail": "Mail",
   "mailLogEmpty": "No mail sent from this record yet",
   "mailTemplate": "Template",

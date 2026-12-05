@@ -152,9 +152,11 @@ export async function recordCellHistory(
   tableId: string,
   columns: HistoryColumn[],
   changes: FieldChange[],
+  origin: 'user' | 'automation' = 'user',
 ) {
   const byId = new Map(columns.map((column) => [column.id, column]))
   const labels = await historyLabels(db, tableId, columns, changes)
+  const recordedActor = origin === 'automation' ? null : actorId
   const rows = []
   for (const change of changes) {
     const column = byId.get(change.columnId)
@@ -166,7 +168,8 @@ export async function recordCellHistory(
       tableId,
       rowId: change.rowId,
       columnId: change.columnId,
-      actorId,
+      actorId: recordedActor,
+      origin,
       beforeText: before,
       afterText: after,
     })
@@ -185,6 +188,7 @@ type HistoryEntry = {
   columnName: string
   actorId: string | null
   actorName: string | null
+  origin: string
   before: string
   after: string
   createdAt: Date
@@ -197,7 +201,7 @@ export function collapseFieldHistory(entries: HistoryEntry[]) {
   const open = new Map<string, HistoryEntry & { lastAt: number }>()
   const closed: HistoryEntry[] = []
   for (const entry of chronological) {
-    const key = `${entry.columnId}:${entry.actorId ?? ''}`
+    const key = `${entry.columnId}:${entry.origin}:${entry.actorId ?? ''}`
     const current = open.get(key)
     if (current && entry.createdAt.getTime() - current.lastAt <= HISTORY_BURST_MS) {
       current.after = entry.after
@@ -237,6 +241,7 @@ export async function listFieldHistory(db: AppDatabase, subject: Subject, rowId:
       columnName: tableColumns.name,
       actorId: fieldHistory.actorId,
       actorName: users.username,
+      origin: fieldHistory.origin,
       before: fieldHistory.beforeText,
       after: fieldHistory.afterText,
       createdAt: fieldHistory.createdAt,
@@ -251,7 +256,8 @@ export async function listFieldHistory(db: AppDatabase, subject: Subject, rowId:
     id: entry.id,
     columnId: entry.columnId,
     columnName: entry.columnName,
-    actorName: entry.actorName,
+    actorName: entry.origin === 'automation' ? null : entry.actorName,
+    origin: entry.origin === 'automation' ? 'automation' : 'user',
     before: entry.before,
     after: entry.after,
     createdAt: entry.createdAt.toISOString(),

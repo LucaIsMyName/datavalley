@@ -216,6 +216,7 @@
   "fieldHistoryWhen": "Zeit",
   "fieldHistoryEmpty": "Noch keine Änderungen",
   "fieldHistorySomeone": "Jemand",
+  "fieldHistoryAutomation": "Automatisierung",
   "mail": "E-Mail",
   "mailLogEmpty": "Von diesem Datensatz wurde noch keine E-Mail gesendet",
   "mailTemplate": "Vorlage",
