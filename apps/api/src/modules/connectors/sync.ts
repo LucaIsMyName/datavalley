@@ -28,9 +28,9 @@ import { assertTableDataEditable } from '../tables/resolve.js'
 import { notifySyncFailure } from '../rows/notices.js'
 import { rowDeleteRestriction } from '../rows/delete-guard.js'
 import { persistCell } from '../rows/cells.js'
-import { refreshDependentFormulas } from '../formulas/service.js'
 import { invalidateFormulaCacheForTable } from '../formulas/formula-cache.js'
-import { advanceRowVersion } from '../rows/versions.js'
+import { mutateRowCells } from '../rows/mutate.js'
+import { settleRowWrites } from '../rows/service.js'
 import { fetchConnectorPayload, type ConnectorAuthConfig } from './fetch.js'
 import { connectorApiKey } from './service.js'
 import { generateKeyBetween } from 'fractional-indexing'
@@ -266,13 +266,11 @@ async function syncBinding(
     })
     .where(eq(tableConnectorBindings.id, binding.id))
   if (actor) {
-    await refreshDependentFormulas(
-      db,
-      actor,
-      touched.map((cell) => ({ tableId: table.id, columnId: cell.columnId, rowId: cell.rowId })),
-      [table.id],
-      { publish: false },
-    )
+    await settleRowWrites(db, {
+      subject: actor,
+      touches: touched.map((cell) => ({ tableId: table.id, columnId: cell.columnId, rowId: cell.rowId })),
+      wholeTableIds: [table.id],
+    })
   } else if (touched.length > 0 || deleted > 0) {
     await invalidateFormulaCacheForTable(db, table.id)
   }
@@ -287,39 +285,40 @@ async function writeMappedCells(
   columnMap: Record<string, string>,
   mapped: Record<string, string>,
 ) {
-  const touched: { columnId: string; rowId: string }[] = []
+  const planned: { columnId: string; column: LoadedColumn; raw: string }[] = []
   for (const [fieldKey, columnId] of Object.entries(columnMap)) {
     const column = columns.find((item) => item.id === columnId)
     if (!column || column.type === 'formula' || column.type === 'row_id') continue
-    const raw = mapped[fieldKey] ?? ''
-    const parsed = parseCell(column, raw)
-    if (!parsed) {
-      await db
-        .delete(tableCells)
-        .where(and(eq(tableCells.rowId, rowId), eq(tableCells.columnId, columnId)))
-      touched.push({ columnId, rowId })
-      continue
-    }
-    await persistCell(db, {
-      tableId,
-      rowId,
-      columnId,
-      parsed,
-      background: null,
-      formatRules: [],
-      mode: 'replace',
-    })
-    touched.push({ columnId, rowId })
+    planned.push({ columnId, column, raw: mapped[fieldKey] ?? '' })
   }
-  if (touched.length === 0) return touched
-  const version = await advanceRowVersion(
-    db,
+  if (planned.length === 0) return []
+  const mutated = await mutateRowCells(db, {
     rowId,
-    null,
-    touched.map((cell) => cell.columnId),
-  )
-  if (version.status !== 'saved') throw new Error('Could not record the synced row version')
-  return touched
+    expected: null,
+    keys: planned.map((cell) => cell.columnId),
+    apply: async (tx) => {
+      for (const cell of planned) {
+        const parsed = parseCell(cell.column, cell.raw)
+        if (!parsed) {
+          await tx
+            .delete(tableCells)
+            .where(and(eq(tableCells.rowId, rowId), eq(tableCells.columnId, cell.columnId)))
+          continue
+        }
+        await persistCell(tx, {
+          tableId,
+          rowId,
+          columnId: cell.columnId,
+          parsed,
+          background: null,
+          formatRules: [],
+          mode: 'replace',
+        })
+      }
+    },
+  })
+  if (mutated.status !== 'saved') throw new Error('Could not record the synced row version')
+  return planned.map((cell) => ({ columnId: cell.columnId, rowId }))
 }
 
 async function applyRetention(

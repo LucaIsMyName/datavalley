@@ -36,7 +36,8 @@ import {
 } from '../../column-types/index.js'
 import { assertMediaReadable, loadMediaFile } from '../platform/media-access.js'
 import { AppError, badRequest, conflict, notFound, versionConflict } from '../../errors.js'
-import { advanceRowVersion, rowFieldKeys } from './versions.js'
+import { mutateRowCells } from './mutate.js'
+import { rowFieldKeys } from './versions.js'
 import { allows, assertCan, resolveGrants } from '../../security/access.js'
 import { writeAudit } from '../../security/audit.js'
 import type { Subject } from '../../security/subject.js'
@@ -60,7 +61,7 @@ import {
 } from '../tables/service.js'
 import { persistCell } from './cells.js'
 import { importDuplicateWarnings } from './duplicates.js'
-import { displayLabels, previousCellValues, recordCellHistory } from './history.js'
+import { displayLabels, previousCellValues, recordCellHistory, type FieldChange } from './history.js'
 import { rowDisplayTitle } from './titles.js'
 import { announceAssignments, readPreviousUserIds, recordAutomationFailure, recordTitle, titleFromInput } from './notices.js'
 import { runProjectAutomations } from './automations.js'
@@ -189,6 +190,85 @@ async function recordAutomationWrite(
     actorType: 'automation',
     source: 'automation',
   })
+}
+
+type RowSettlement = {
+  subject: Subject
+  touches?: FormulaTouch[]
+  wholeTableIds?: string[]
+  refreshFormulas?: boolean
+  audit?: {
+    action: string
+    resourceType: string
+    resourceId?: string | null
+    metadata?: Record<string, unknown>
+    actorType?: string
+    source?: string
+  }
+  automationWrite?: { tableId: string; rowId: string; columnIds: string[] }
+  history?: {
+    userId: string | null
+    tableId: string
+    columns: LoadedColumn[]
+    changes: FieldChange[]
+    origin?: 'user' | 'automation'
+  }
+  /** Present the row, publish it, and send mail. Runs after history and before automations. */
+  beforeAutomations?: () => Promise<void>
+  follow?: {
+    table: { id: string; name: string; projectId: string }
+    columns: LoadedColumn[]
+    changes: FieldChange[]
+    env?: Env
+    event?: 'row_created' | 'column_changed' | 'row_deleted'
+    scope?: 'all' | 'local'
+  }
+}
+
+/**
+ * Post-commit steps for a row write. Formula refresh, audit, and history always run here so an
+ * automation or a sync cannot save cells and skip the stored result those cells invalidate.
+ * Realtime publish and automations follow, and stay outside the cell transaction.
+ */
+export async function settleRowWrites(db: AppDatabase, input: RowSettlement) {
+  const touches = input.touches ?? []
+  const wholeTableIds = input.wholeTableIds ?? []
+  if (input.refreshFormulas !== false && (touches.length > 0 || wholeTableIds.length > 0)) {
+    await refreshDependentFormulas(db, input.subject, touches, wholeTableIds, { publish: false })
+  }
+  if (input.audit) await writeAudit(db, input.subject, input.audit)
+  if (input.automationWrite) {
+    await recordAutomationWrite(
+      db,
+      input.subject,
+      input.automationWrite.tableId,
+      input.automationWrite.rowId,
+      input.automationWrite.columnIds,
+    )
+  }
+  if (input.history) {
+    await recordCellHistory(
+      db,
+      input.history.userId,
+      input.history.tableId,
+      input.history.columns,
+      input.history.changes,
+      input.history.origin ?? 'user',
+    )
+  }
+  if (input.beforeAutomations) await input.beforeAutomations()
+  if (input.follow) {
+    await followStageChanges(
+      db,
+      input.subject,
+      input.follow.table,
+      input.follow.columns,
+      input.follow.changes,
+      input.follow.env,
+      input.follow.event ?? 'column_changed',
+      input.follow.scope ?? 'all',
+    )
+  }
 }
 
 async function cellsFor(db: AppDatabase, rowIds: string[], columnIds?: string[]) {
@@ -933,75 +1013,80 @@ export async function createRow(
         createdBy: subject.id,
       })
       .returning()
-    for (const [columnId, value] of Object.entries(cells)) {
-      const column = columns.find((item) => item.id === columnId)
-      if (!column || !isWritable(column.type)) throw badRequest('Unknown column')
-      if (writer === 'caller') assertColumnEdit(subject, grants, { id: dataTableId, projectId: table.projectId }, column.id)
-      await assertReferences(
-        tx,
-        subject,
-        dataTableId,
-        table.projectId,
-        column,
-        value,
-      )
-      await writeCell(tx, dataTableId, created.id, column, value, undefined, {
-        subject,
-        requireTargetView: writer === 'caller',
+    const columnIds = Object.keys(cells)
+    if (columnIds.length > 0) {
+      // The insert already set this row's version. Cells belong to that version.
+      const mutated = await mutateRowCells(tx, {
+        rowId: created.id,
+        expected: null,
+        keys: columnIds,
+        bumpVersion: false,
+        apply: async (database) => {
+          for (const [columnId, value] of Object.entries(cells)) {
+            const column = columns.find((item) => item.id === columnId)
+            if (!column || !isWritable(column.type)) throw badRequest('Unknown column')
+            if (writer === 'caller') {
+              assertColumnEdit(subject, grants, { id: dataTableId, projectId: table.projectId }, column.id)
+            }
+            await assertReferences(database, subject, dataTableId, table.projectId, column, value)
+            await writeCell(database, dataTableId, created.id, column, value, undefined, {
+              subject,
+              requireTargetView: writer === 'caller',
+            })
+          }
+        },
       })
+      if (mutated.status === 'missing') throw notFound()
     }
     return created
   })
-  if (refreshFormulas) {
-    await refreshDependentFormulas(
-      db,
-      subject,
-      Object.keys(cells).map((columnId) => ({ tableId: dataTableId, columnId, rowId: row.id })),
-      [dataTableId],
-      { publish: false },
-    )
-  }
-  if (notify) await publishTableSignal(db, subject.id, table.id, 'rows.changed')
   const columnIds = Object.keys(cells)
-  await recordCellHistory(
-    db,
-    writer === 'automation' ? null : subject.kind === 'user' ? subject.id : null,
-    dataTableId,
-    columns,
-    columnIds.map((columnId) => ({ rowId: row.id, columnId, before: null, after: cells[columnId] })),
-    writer === 'automation' ? 'automation' : 'user',
-  )
-  if (writer === 'automation') await recordAutomationWrite(db, subject, dataTableId, row.id, columnIds)
-  await announceAssignments(
-    db,
-    env,
+  const initial = columnIds.map((columnId) => ({
+    rowId: row.id,
+    columnId,
+    before: null,
+    after: cells[columnId],
+  }))
+  if (initial.length === 0) initial.push({ rowId: row.id, columnId: '', before: null, after: null })
+  await settleRowWrites(db, {
     subject,
-    { id: dataTableId, name: table.name, projectId: table.projectId },
-    row.id,
-    columns,
-    cells,
-    new Map(),
-    titleFromInput(columns, cells),
-  )
-  if (notify && runAutomations) {
-    const initial = Object.entries(cells).map((entry) => ({
-      rowId: row.id,
-      columnId: entry[0],
-      before: null,
-      after: entry[1],
-    }))
-    if (initial.length === 0) initial.push({ rowId: row.id, columnId: '', before: null, after: null })
-    await followStageChanges(
-      db,
-      subject,
-      { id: dataTableId, name: table.name, projectId: table.projectId },
+    touches: columnIds.map((columnId) => ({ tableId: dataTableId, columnId, rowId: row.id })),
+    wholeTableIds: [dataTableId],
+    refreshFormulas,
+    automationWrite: writer === 'automation' ? { tableId: dataTableId, rowId: row.id, columnIds } : undefined,
+    history: {
+      userId: writer === 'automation' ? null : subject.kind === 'user' ? subject.id : null,
+      tableId: dataTableId,
       columns,
-      initial,
-      env,
-      'row_created',
-      automationScope,
-    )
-  }
+      changes: columnIds.map((columnId) => ({ rowId: row.id, columnId, before: null, after: cells[columnId] })),
+      origin: writer === 'automation' ? 'automation' : 'user',
+    },
+    beforeAutomations: async () => {
+      if (notify) await publishTableSignal(db, subject.id, table.id, 'rows.changed')
+      await announceAssignments(
+        db,
+        env,
+        subject,
+        { id: dataTableId, name: table.name, projectId: table.projectId },
+        row.id,
+        columns,
+        cells,
+        new Map(),
+        titleFromInput(columns, cells),
+      )
+    },
+    follow:
+      notify && runAutomations
+        ? {
+            table: { id: dataTableId, name: table.name, projectId: table.projectId },
+            columns,
+            changes: initial,
+            env,
+            event: 'row_created',
+            scope: automationScope,
+          }
+        : undefined,
+  })
   const [freshVersion] = await db
     .select({ version: tableRows.version })
     .from(tableRows)
@@ -1072,118 +1157,109 @@ export async function patchRow(
     ...Object.keys(input.backgrounds ?? {}).map(rowFieldKeys.background),
     ...Object.keys(input.formats ?? {}).map(rowFieldKeys.format),
   ]
-  await db.transaction(async (tx) => {
-    const advanced = await advanceRowVersion(tx, row.id, input.version, writtenKeys, {
-      ...('color' in input ? { color: input.color ?? null } : {}),
-      ...('notes' in input ? { notes: input.notes ?? '' } : {}),
-    })
-    if (advanced.status === 'missing') throw notFound()
-    if (advanced.status === 'conflict') {
-      const current = await presentRowRecord(
-        tx,
-        subject,
-        table.id,
-        table.projectId,
-        row.id,
-      )
-      throw versionConflict(undefined, { row: current })
-    }
-    for (const [columnId, value] of Object.entries(cells)) {
-      const column = columns.find((item) => item.id === columnId)!
-      await assertReferences(
-        tx,
-        subject,
-        table.id,
-        table.projectId,
-        column,
-        value,
-      )
-      await writeCell(tx, table.id, row.id, column, value, undefined, { subject, requireTargetView: true })
-    }
-    for (const [columnId, background] of Object.entries(input.backgrounds ?? {})) {
-      const column = columns.find((item) => item.id === columnId)
-      if (!column) throw badRequest('Unknown column')
-      await setBackground(tx, table.id, row.id, column.id, background)
-    }
-    for (const [columnId, rules] of Object.entries(input.formats ?? {})) {
-      const column = columns.find((item) => item.id === columnId)
-      if (!column) throw badRequest('Unknown column')
-      const prepared = await canonicalizeFormatRules(
-        tx,
-        subject,
-        table.id,
-        rules,
-      )
-      if (prepared.some((rule) => !rule.expression))
-        throw badRequest('A cell condition needs a formula')
-      await setCellFormats(
-        tx,
-        table.id,
-        row.id,
-        column.id,
-        prepared.map((rule) => ({ ...rule, columnId })),
-      )
-    }
-  })
-  if (columnIds.length > 0) {
-    await refreshDependentFormulas(
-      db,
-      subject,
-      columnIds.map((columnId) => ({ tableId: table.id, columnId, rowId: row.id })),
-      [],
-      { publish: false },
-    )
-  }
-  await writeAudit(db, subject, {
-    action: 'cell.update',
-    resourceType: 'row',
-    resourceId: row.id,
-    metadata: { columnIds },
-  })
-  const [fresh] = await db.select().from(tableRows).where(eq(tableRows.id, row.id))
-  const stored = await cellsFor(db, [row.id])
-  const visible = await visibleColumns(db, subject, table.id, table.projectId, columns)
-  const [presented] = await attachRelationLabels(
-    db,
-    subject,
-    visible,
-    await attachFormulaValues(
-      db,
-      subject,
-      table.id,
-      visible,
-      presentRows(visible, [fresh], stored, await titleContextFor(db, table.id, visible, stored)),
-    ),
-  )
-  publishRowUpdated(subject.id, table.projectId, table.id, presented)
-  publishRealtime(table.projectId, {
-    type: 'rows.changed',
-    actorId: subject.id,
-    projectId: table.projectId,
-    tableId: table.id,
-  })
-  await announceAssignments(
-    db,
-    env,
-    subject,
-    { id: table.id, name: table.name, projectId: table.projectId },
-    row.id,
-    columns,
-    cells,
-    previousAssignees,
-    recordTitle(columns, stored, row.id),
-  )
   const historyChanges = columnIds.map((columnId) => ({
     rowId: row.id,
     columnId,
     before: previousValues.get(`${row.id}:${columnId}`) ?? null,
     after: cells[columnId],
   }))
-  await recordCellHistory(db, subject.kind === 'user' ? subject.id : null, table.id, columns, historyChanges)
-  await followStageChanges(db, subject, table, columns, historyChanges, env)
+  const mutated = await mutateRowCells(db, {
+    rowId: row.id,
+    expected: input.version,
+    keys: writtenKeys,
+    fields: {
+      ...('color' in input ? { color: input.color ?? null } : {}),
+      ...('notes' in input ? { notes: input.notes ?? '' } : {}),
+    },
+    apply: async (tx) => {
+      for (const [columnId, value] of Object.entries(cells)) {
+        const column = columns.find((item) => item.id === columnId)
+        if (!column) throw badRequest('Unknown column')
+        await assertReferences(tx, subject, table.id, table.projectId, column, value)
+        await writeCell(tx, table.id, row.id, column, value, undefined, { subject, requireTargetView: true })
+      }
+      for (const [columnId, background] of Object.entries(input.backgrounds ?? {})) {
+        const column = columns.find((item) => item.id === columnId)
+        if (!column) throw badRequest('Unknown column')
+        await setBackground(tx, table.id, row.id, column.id, background)
+      }
+      for (const [columnId, rules] of Object.entries(input.formats ?? {})) {
+        const column = columns.find((item) => item.id === columnId)
+        if (!column) throw badRequest('Unknown column')
+        const prepared = await canonicalizeFormatRules(tx, subject, table.id, rules)
+        if (prepared.some((rule) => !rule.expression)) throw badRequest('A cell condition needs a formula')
+        await setCellFormats(
+          tx,
+          table.id,
+          row.id,
+          column.id,
+          prepared.map((rule) => ({ ...rule, columnId })),
+        )
+      }
+    },
+  })
+  if (mutated.status === 'missing') throw notFound()
+  if (mutated.status === 'conflict') {
+    const current = await presentRowRecord(db, subject, table.id, table.projectId, row.id)
+    throw versionConflict(undefined, { row: current })
+  }
+  let presentedVersion = mutated.version
+  await settleRowWrites(db, {
+    subject,
+    touches: columnIds.map((columnId) => ({ tableId: table.id, columnId, rowId: row.id })),
+    audit: {
+      action: 'cell.update',
+      resourceType: 'row',
+      resourceId: row.id,
+      metadata: { columnIds },
+    },
+    history: {
+      userId: subject.kind === 'user' ? subject.id : null,
+      tableId: table.id,
+      columns,
+      changes: historyChanges,
+    },
+    beforeAutomations: async () => {
+      const [fresh] = await db.select().from(tableRows).where(eq(tableRows.id, row.id))
+      const stored = await cellsFor(db, [row.id])
+      const visible = await visibleColumns(db, subject, table.id, table.projectId, columns)
+      const [presented] = await attachRelationLabels(
+        db,
+        subject,
+        visible,
+        await attachFormulaValues(
+          db,
+          subject,
+          table.id,
+          visible,
+          presentRows(visible, [fresh], stored, await titleContextFor(db, table.id, visible, stored)),
+        ),
+      )
+      if (presented) presentedVersion = presented.version
+      publishRowUpdated(subject.id, table.projectId, table.id, presented)
+      publishRealtime(table.projectId, {
+        type: 'rows.changed',
+        actorId: subject.id,
+        projectId: table.projectId,
+        tableId: table.id,
+      })
+      await announceAssignments(
+        db,
+        env,
+        subject,
+        { id: table.id, name: table.name, projectId: table.projectId },
+        row.id,
+        columns,
+        cells,
+        previousAssignees,
+        recordTitle(columns, stored, row.id),
+      )
+    },
+    follow: { table, columns, changes: historyChanges, env },
+  })
   // Automations can rewrite this row after the response was assembled. Return that write so the editor keeps the new version.
   const settled = await presentRowRecord(db, subject, table.id, table.projectId, row.id)
-  if (settled.version !== presented.version) {
+  if (settled.version !== presentedVersion) {
     publishRowUpdated(subject.id, table.projectId, table.id, settled)
   }
   return settled
@@ -1266,76 +1342,6 @@ export async function bulkPatch(
         .map((columnId) => ({ rowId: update.rowId, columnId })),
     ),
   )
-  await db.transaction(async (tx) => {
-    const database = tx
-    for (const update of updates) {
-      const row = rowById.get(update.rowId)!
-      const advanced = await advanceRowVersion(database, row.id, update.version, Object.keys(update.cells))
-      if (advanced.status === 'missing') throw notFound()
-      if (advanced.status === 'conflict') {
-        const current = await presentRowRecord(database, subject, dataTableId, table.projectId, row.id)
-        throw versionConflict(undefined, { row: current, rowId: row.id })
-      }
-      for (const [columnId, value] of Object.entries(update.cells)) {
-        const column = columnById.get(columnId)!
-        await assertReferences(database, subject, dataTableId, table.projectId, column, value)
-        await writeCell(database, dataTableId, row.id, column, value, undefined, {
-          subject,
-          requireTargetView: true,
-        })
-      }
-    }
-  })
-  await refreshDependentFormulas(
-    db,
-    subject,
-    updates.flatMap((update) =>
-      Object.keys(update.cells).map((columnId) => ({ tableId: dataTableId, columnId, rowId: update.rowId })),
-    ),
-    [],
-    { publish: false },
-  )
-  await writeAudit(db, subject, {
-    action: 'cell.bulk_update',
-    resourceType: 'table',
-    resourceId: table.id,
-    metadata: { count: cellCount, rows: rowIds.length },
-  })
-  const fresh = await db.select().from(tableRows).where(inArray(tableRows.id, rowIds))
-  const stored = await cellsFor(db, rowIds)
-  const visible = await visibleColumns(db, subject, dataTableId, table.projectId, columns)
-  const presented = await attachRelationLabels(
-    db,
-    subject,
-    visible,
-    await attachFormulaValues(
-      db,
-      subject,
-      dataTableId,
-      visible,
-      presentRows(visible, fresh, stored, await titleContextFor(db, dataTableId, visible, stored)),
-    ),
-  )
-  for (const row of presented) publishRowUpdated(subject.id, table.projectId, table.id, row)
-  publishRealtime(table.projectId, {
-    type: 'rows.changed',
-    actorId: subject.id,
-    projectId: table.projectId,
-    tableId: table.id,
-  })
-  for (const update of updates) {
-    await announceAssignments(
-      db,
-      env,
-      subject,
-      { id: dataTableId, name: table.name, projectId: table.projectId },
-      update.rowId,
-      columns,
-      update.cells,
-      previousAssignees,
-      recordTitle(columns, stored, update.rowId),
-    )
-  }
   const historyChanges = updates.flatMap((update) =>
     Object.keys(update.cells).map((columnId) => ({
       rowId: update.rowId,
@@ -1344,8 +1350,92 @@ export async function bulkPatch(
       after: update.cells[columnId],
     })),
   )
-  await recordCellHistory(db, subject.kind === 'user' ? subject.id : null, dataTableId, columns, historyChanges)
-  await followStageChanges(db, subject, { ...table, id: dataTableId }, columns, historyChanges, env)
+  await db.transaction(async (tx) => {
+    const database = tx
+    for (const update of updates) {
+      const row = rowById.get(update.rowId)
+      if (!row) throw notFound()
+      const mutated = await mutateRowCells(database, {
+        rowId: row.id,
+        expected: update.version,
+        keys: Object.keys(update.cells),
+        apply: async (writer) => {
+          for (const [columnId, value] of Object.entries(update.cells)) {
+            const column = columnById.get(columnId)
+            if (!column) throw badRequest('Unknown column')
+            await assertReferences(writer, subject, dataTableId, table.projectId, column, value)
+            await writeCell(writer, dataTableId, row.id, column, value, undefined, {
+              subject,
+              requireTargetView: true,
+            })
+          }
+        },
+      })
+      if (mutated.status === 'missing') throw notFound()
+      if (mutated.status === 'conflict') {
+        const current = await presentRowRecord(database, subject, dataTableId, table.projectId, row.id)
+        throw versionConflict(undefined, { row: current, rowId: row.id })
+      }
+    }
+  })
+  let presented: { id: string; version: number }[] = []
+  await settleRowWrites(db, {
+    subject,
+    touches: updates.flatMap((update) =>
+      Object.keys(update.cells).map((columnId) => ({ tableId: dataTableId, columnId, rowId: update.rowId })),
+    ),
+    audit: {
+      action: 'cell.bulk_update',
+      resourceType: 'table',
+      resourceId: table.id,
+      metadata: { count: cellCount, rows: rowIds.length },
+    },
+    history: {
+      userId: subject.kind === 'user' ? subject.id : null,
+      tableId: dataTableId,
+      columns,
+      changes: historyChanges,
+    },
+    beforeAutomations: async () => {
+      const fresh = await db.select().from(tableRows).where(inArray(tableRows.id, rowIds))
+      const stored = await cellsFor(db, rowIds)
+      const visible = await visibleColumns(db, subject, dataTableId, table.projectId, columns)
+      const rows = await attachRelationLabels(
+        db,
+        subject,
+        visible,
+        await attachFormulaValues(
+          db,
+          subject,
+          dataTableId,
+          visible,
+          presentRows(visible, fresh, stored, await titleContextFor(db, dataTableId, visible, stored)),
+        ),
+      )
+      presented = rows
+      for (const row of rows) publishRowUpdated(subject.id, table.projectId, table.id, row)
+      publishRealtime(table.projectId, {
+        type: 'rows.changed',
+        actorId: subject.id,
+        projectId: table.projectId,
+        tableId: table.id,
+      })
+      for (const update of updates) {
+        await announceAssignments(
+          db,
+          env,
+          subject,
+          { id: dataTableId, name: table.name, projectId: table.projectId },
+          update.rowId,
+          columns,
+          update.cells,
+          previousAssignees,
+          recordTitle(columns, stored, update.rowId),
+        )
+      }
+    },
+    follow: { table: { ...table, id: dataTableId }, columns, changes: historyChanges, env },
+  })
   const settled = await Promise.all(
     presented.map((row) => presentRowRecord(db, subject, dataTableId, table.projectId, row.id)),
   )
@@ -1377,33 +1467,33 @@ async function writeAutomationCells(
     columns,
     writes.map(({ column }) => ({ rowId, columnId: column.id })),
   )
-  for (const { column, value } of writes) {
-    await writeCell(db, tableId, rowId, column, value, undefined, { subject, requireTargetView: false })
-  }
   const columnIds = writes.map(({ column }) => column.id)
-  await advanceRowVersion(db, rowId, null, columnIds)
-  await recordCellHistory(
-    db,
-    null,
-    tableId,
-    columns,
-    writes.map(({ column, value }) => ({
-      rowId,
-      columnId: column.id,
-      before: previous.get(`${rowId}:${column.id}`) ?? null,
-      after: value,
-    })),
-    'automation',
-  )
-  await recordAutomationWrite(db, subject, tableId, rowId, columnIds)
-  await refreshDependentFormulas(
-    db,
+  const changes = writes.map(({ column, value }) => ({
+    rowId,
+    columnId: column.id,
+    before: previous.get(`${rowId}:${column.id}`) ?? null,
+    after: value,
+  }))
+  const mutated = await mutateRowCells(db, {
+    rowId,
+    expected: null,
+    keys: columnIds,
+    apply: async (tx) => {
+      for (const { column, value } of writes) {
+        await writeCell(tx, tableId, rowId, column, value, undefined, { subject, requireTargetView: false })
+      }
+    },
+  })
+  if (mutated.status !== 'saved') return
+  await settleRowWrites(db, {
     subject,
-    columnIds.map((columnId) => ({ tableId, columnId, rowId })),
-    [],
-    { publish: false },
-  )
-  await publishTableSignal(db, subject.id, tableId, 'rows.changed')
+    touches: columnIds.map((columnId) => ({ tableId, columnId, rowId })),
+    automationWrite: { tableId, rowId, columnIds },
+    history: { userId: null, tableId, columns, changes, origin: 'automation' },
+    beforeAutomations: async () => {
+      await publishTableSignal(db, subject.id, tableId, 'rows.changed')
+    },
+  })
 }
 
 async function followStageChanges(
@@ -1541,32 +1631,37 @@ export async function fillDown(
   const source = await cellsFor(db, [sourceRow.id])
   const sourceCell = source.find((cell) => cell.columnId === column.id)
   const value = readCell(column, sourceCell)
+  const targetIds = input.rowIds.slice(1)
   await db.transaction(async (tx) => {
     const database = tx
-    for (const rowId of input.rowIds.slice(1)) {
+    for (const rowId of targetIds) {
       const { row } = await assertRow(database, subject, rowId, 'edit')
       if (row.tableId !== dataTableId) throw notFound()
-      const expected = input.versions?.[rowId] ?? row.version
-      const advanced = await advanceRowVersion(database, row.id, expected, [column.id])
-      if (advanced.status === 'missing') throw notFound()
-      if (advanced.status === 'conflict') {
+      const mutated = await mutateRowCells(database, {
+        rowId: row.id,
+        expected: input.versions?.[rowId] ?? row.version,
+        keys: [column.id],
+        apply: async (writer) => {
+          await writeCell(writer, dataTableId, row.id, column, value, undefined, {
+            subject,
+            requireTargetView: true,
+          })
+        },
+      })
+      if (mutated.status === 'missing') throw notFound()
+      if (mutated.status === 'conflict') {
         const current = await presentRowRecord(database, subject, dataTableId, table.projectId, row.id)
         throw versionConflict(undefined, { row: current, rowId: row.id })
       }
-      await writeCell(database, dataTableId, row.id, column, value, undefined, {
-        subject,
-        requireTargetView: true,
-      })
     }
   })
-  await refreshDependentFormulas(
-    db,
+  await settleRowWrites(db, {
     subject,
-    input.rowIds.slice(1).map((rowId) => ({ tableId: dataTableId, columnId: column.id, rowId })),
-    [],
-    { publish: false },
-  )
-  await publishTableSignal(db, subject.id, table.id, 'rows.changed')
+    touches: targetIds.map((rowId) => ({ tableId: dataTableId, columnId: column.id, rowId })),
+    beforeAutomations: async () => {
+      await publishTableSignal(db, subject.id, table.id, 'rows.changed')
+    },
+  })
 }
 
 export async function linkRelationRecord(
